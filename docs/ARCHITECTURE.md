@@ -72,13 +72,15 @@ scripts/gen-ios-bindings.sh
 
 - Clipboard watch: message-only HWND + `AddClipboardFormatListener`; on `WM_CLIPBOARDUPDATE`, read `CF_UNICODETEXT` (skip if own write — tag with `GetClipboardSequenceNumber` bookkeeping to avoid loops), push into core's stage ring.
 - Clipboard write on CLIP_PUSH: open/empty/set with retry loop (clipboard is contended; 5 × 50 ms backoff).
+- Images (ADR-11): `image_clip.rs` converts between wire PNG/JPEG and `CF_DIB` (portable, tested on any host). Writes `CF_DIB` + raw `PNG`/`JFIF`; reads `PNG`, else `CF_DIBV5`/`CF_DIB` → PNG.
+- PC→iPhone send (ADR-10): tray item + `RegisterHotKey` (Ctrl+Alt+Shift+C, handled in the tray thread's message loop) → `AgentState::send_to_phone`, which fans out to every held session's channel or fills the one-slot outbox. Session tasks `select!` between the socket and that channel.
 - Toasts via `windows` crate WinRT `ToastNotificationManager`; AUMID registered by installer.
 - Single instance via named mutex. Autostart via `HKCU\...\Run` toggle.
 - Distribution: `cargo-wix` MSI + winget manifest; binary target ≤ 6 MB (strip + LTO + `opt-level="z"` where hot paths allow).
 
 ## 6. iOS specifics
 
-- App target: SwiftUI. Screens: Home (status, last clips, Beam button), Pair (camera + SAS), Settings. Local Network permission primed with a pre-prompt explainer before first mDNS browse.
+- App target: SwiftUI. Screens: Home (status, received clip, Beam button, photo picker, staged clips), Pair (camera + SAS), Settings. While active, `CoreController` runs the receive loop (`receive_next_await` on a detached task, `stop_receiving` on background) and writes what the PC sends to the pasteboard. Local Network permission primed with a pre-prompt explainer before first mDNS browse.
 - Send intent extension: `AppIntent` "Beam Clipboard" — `supportedModes: .background`, reads `UIPasteboard.general` (this triggers the paste-permission chip; user sets "Allow Always" for the Shortcut once), calls `beam_text_await`. Donated so it appears in Spotlight/Action Button picker. Control Center `ControlWidget` wraps the same intent.
 - Keyboard extension: `RequestsOpenAccess = YES` (required for network). UI = single row of staged-clip chips + refresh. Direct `textDocumentProxy.insertText` — never touches the pasteboard, which both avoids the iOS paste banner and is genuinely more private.
 - Share extension: accepts `public.plain-text`/`public.url`, same beam path, closes on ACK.
@@ -105,4 +107,4 @@ Bindings + xcframework are rebuilt whenever `ffi.rs` changes; CI job verifies bi
 
 ## 9. Key decisions
 
-See DECISIONS.md. Highlights: ADR-1 shared Rust core + UniFFI (portfolio goal + single protocol impl) · ADR-2 LAN-only, no relay (trust model is the product) · ADR-3 phone-always-dials (iOS background listening impossible; simplifies NAT/firewall story to one inbound rule on the PC) · ADR-4 mDNS over UDP broadcast · ADR-5 CBOR over protobuf/JSON (no schema toolchain, compact, `serde`-native) · ADR-6 pairing QR window in egui to keep the agent dependency-light.
+See DECISIONS.md. Highlights: ADR-1 shared Rust core + UniFFI (portfolio goal + single protocol impl) · ADR-2 LAN-only, no relay (trust model is the product) · ADR-3 phone-always-dials (iOS background listening impossible; simplifies NAT/firewall story to one inbound rule on the PC) · ADR-4 mDNS over UDP broadcast · ADR-5 CBOR over protobuf/JSON (no schema toolchain, compact, `serde`-native) · ADR-6 pairing QR window in egui to keep the agent dependency-light · ADR-10 the PC sends on a connection the foreground app holds open · ADR-11 PNG/JPEG images in Phase 1, chunked, never staged.

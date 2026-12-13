@@ -1,7 +1,8 @@
+import PhotosUI
 import SwiftUI
 import UIKit
 
-/// Status, the in-app Beam button (SPEC R4), and the PC's staged clips.
+/// Status, the in-app Beam button (SPEC R4), what the PC sent, and its staged clips.
 ///
 /// The Action Button path does not come through here — it runs in the intent extension
 /// without launching the app (SPEC R3). This screen exists for the first beam, for
@@ -9,6 +10,7 @@ import UIKit
 struct HomeView: View {
     @EnvironmentObject private var core: CoreController
     @State private var showPairing = false
+    @State private var photoItem: PhotosPickerItem?
 
     var body: some View {
         NavigationStack {
@@ -16,6 +18,7 @@ struct HomeView: View {
                 statusSection
                 if core.isPaired {
                     beamSection
+                    receivedSection
                     stagedSection
                 }
             }
@@ -48,7 +51,7 @@ struct HomeView: View {
                 Label {
                     VStack(alignment: .leading) {
                         Text(core.peerName ?? "Your PC")
-                        Text("Paired").font(.caption).foregroundStyle(.secondary)
+                        receiveStatus
                     }
                 } icon: {
                     Image(systemName: "desktopcomputer").foregroundStyle(.green)
@@ -74,9 +77,7 @@ struct HomeView: View {
     private var beamSection: some View {
         Section("Send") {
             Button {
-                // Reading the pasteboard triggers the iOS paste chip; detectedPatterns
-                // lets us skip that entirely when there is nothing to send.
-                beamPasteboard()
+                core.beamPasteboard()
             } label: {
                 HStack {
                     Label("Beam clipboard to PC", systemImage: "paperplane.fill")
@@ -85,6 +86,17 @@ struct HomeView: View {
                 }
             }
             .disabled(core.isBeaming)
+
+            // Out-of-process picker: no photo-library permission prompt needed.
+            PhotosPicker(selection: $photoItem, matching: .images) {
+                Label("Send a photo to PC", systemImage: "photo.on.rectangle")
+            }
+            .disabled(core.isBeaming)
+            .onChange(of: photoItem) { _, item in
+                guard let item else { return }
+                photoItem = nil
+                sendPhoto(item)
+            }
 
             if let summary = core.lastBeamSummary {
                 Label(summary, systemImage: "checkmark.circle.fill")
@@ -99,8 +111,47 @@ struct HomeView: View {
         }
     }
 
+    @ViewBuilder
+    private var receiveStatus: some View {
+        switch core.receiveState {
+        case .ready:
+            Label("Ready to receive", systemImage: "arrow.down.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+        case .connecting:
+            Text("Connecting…").font(.caption).foregroundStyle(.secondary)
+        case .unreachable:
+            Text("Not reachable — retrying").font(.caption).foregroundStyle(.orange)
+        case .off:
+            Text("Paired").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var receivedSection: some View {
+        if let clip = core.lastReceived {
+            Section("Received") {
+                HStack(spacing: 12) {
+                    if let thumb = clip.thumbnail {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(clip.summary).lineLimit(2)
+                        Text("From \(clip.source) · on your clipboard")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
     private var stagedSection: some View {
-        Section("From your PC") {
+        Section("Recently copied on your PC") {
             if core.stagedClips.isEmpty {
                 Text("Copy something on your PC, then pull to refresh.")
                     .font(.footnote)
@@ -124,14 +175,12 @@ struct HomeView: View {
         }
     }
 
-    private func beamPasteboard() {
-        let pasteboard = UIPasteboard.general
-        // Cheap pre-check that does not trip the paste banner.
-        guard pasteboard.hasStrings || pasteboard.hasURLs else {
-            return
+    private func sendPhoto(_ item: PhotosPickerItem) {
+        Task {
+            // Original bytes (often HEIC); the controller converts and sizes them.
+            guard let data = try? await item.loadTransferable(type: Data.self) else { return }
+            core.beam(photoData: data)
         }
-        let text = pasteboard.string ?? pasteboard.url?.absoluteString ?? ""
-        core.beam(text: text)
     }
 
     private func copyToPasteboard(_ item: FfiStageItem) {

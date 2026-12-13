@@ -138,3 +138,16 @@ Full two-device matrix: pair/unpair/re-pair, beam under weak RSSI, PC sleep/wake
 - [x] Strict CBOR (no trailing bytes), shared `ContentType::classify`, mDNS goodbye on Quit
 - [ ] Windows runtime verification of the above (tray, clipboard, pause) on a real PC
 - [ ] v2 handshake against the iOS app on a device
+
+### Either side sends, plus images (2026-12-13, same branch; ADR-10, ADR-11)
+
+- [x] Core: HOLD (0x26), CLIP_BEGIN/CLIP_CHUNK (0x40/0x41), PNG/JPEG content types,
+      `HeldConnection`, FFI `receive_next_await` / `stop_receiving` / `beam_image_await`;
+      bindings regenerated
+- [x] Agent: tray item + Ctrl+Alt+Shift+C, held-session fan-out, 10-min outbox,
+      clipboard image read/write, EXIF orientation, delivery toasts; end-to-end test
+      over TCP (outbox → live text → multi-chunk image)
+- [x] iOS: foreground receive loop, pasteboard write, image beam from pasteboard,
+      photo picker with HEIC→JPEG and downsizing. **Not compiled: needs Xcode.**
+- [ ] Windows runtime check: hotkey, image paste into Paint/Word, screenshot send
+- [ ] Device check: receive while foregrounded, background → outbox → reopen, 12 MP photo

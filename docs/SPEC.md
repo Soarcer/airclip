@@ -19,9 +19,9 @@ Millions of people carry an iPhone and work on a Windows PC. Moving a URL, verif
 - **No cloud relay / off-LAN sync.** Changes the trust model and the pitch. Tailscale users get off-LAN for free anyway (mDNS won't traverse, but manual IP entry will — P1).
 - **No Android, no macOS, no Linux.** The wedge is iPhone+Windows; other platforms have adequate solutions. Protocol is platform-neutral so ports remain possible.
 - **No clipboard *history* manager on Windows.** Win+V exists. We stage the latest N clips for iPhone pull, not a full manager UI.
-- **No images/files in Phase 1.** Framing supports them (type field + chunking reserved) but implementation is Phase 3. Cutting this halves iOS complexity.
+- **No arbitrary files in Phase 1.** Images (PNG/JPEG) are in (R15, ADR-11); other types reuse the same chunked frames later.
 - **No multi-PC fan-out in Phase 1.** One iPhone ↔ one PC. Protocol supports multiple pairings; UI for it is Phase 3.
-- **No automatic background sync on iOS.** Not a product decision — a platform impossibility. Design embraces it rather than fighting it.
+- **No automatic background sync on iOS.** Not a product decision — a platform impossibility. Design embraces it rather than fighting it. The PC can send to the phone while the app is open (R14); sends to a closed app wait for it.
 
 ## 4. Target users
 
@@ -37,6 +37,8 @@ P0:
 - As a PC user, I want a toast when a clip arrives so that I know it worked without it stealing focus.
 - As an iPhone user, I want to tap a clip from my PC inside any text field so that codes/URLs from my PC flow into iPhone apps.
 - As a privacy-conscious user, I want proof nothing leaves my network so that I can trust it with passwords and personal data.
+- As a PC user, I want to press a hotkey and have my clipboard land on my iPhone when the AirClip app is open, so that either side can start a transfer.
+- As a user of either device, I want to send screenshots and photos, not just text.
 
 P1:
 - As a Back Tap user, I want double-tap-back to send my clipboard so that I don't consume my Action Button.
@@ -57,6 +59,8 @@ P1:
 | R6 | PC→iPhone pull via keyboard extension | Given AirClip keyboard active in a text field; when user taps the fetch row; then PC's staged clips appear ≤ 700 ms; tapping one inserts its text at the cursor. Keyboard requests *no* Full Access beyond what's required for LAN fetch (Open Access required — copy in UI explains why, see IOS-PLATFORM-NOTES §5). |
 | R7 | E2E encryption | All post-handshake frames are ChaCha20-Poly1305 AEAD; identity keys in Keychain/DPAPI; packet capture during transfer shows no plaintext (test: send known string, grep pcap). |
 | R8 | Windows tray agent UX | Tray icon with status (paired/reachable/idle), Pair, Pause, Launch-at-startup toggle, Quit. Installer ≤ 6 MB, no runtime deps, winget-ready manifest. |
+| R14 | PC→iPhone send | Given the iPhone app is in the foreground and paired; when the user picks "Send clipboard to iPhone" or presses Ctrl+Alt+Shift+C on the PC; then the iPhone pasteboard holds the clip and the app shows it, ≤ 1 s p50, and the PC toasts "Sent". If the app is not open, the PC says so and delivers when the app opens within 10 minutes (PROTOCOL §8.4). |
+| R15 | Images both ways | PNG and JPEG up to 16 MiB in both directions via the app (R4 button, photo picker, R14). Windows pastes them in any app; HEIC is converted to JPEG on the phone; portrait photos keep their orientation (ADR-11). |
 | R9 | Failure states | Unreachable PC → iPhone shows actionable error (notification if intent-triggered, inline if in-app). No silent failures anywhere. |
 
 ### P1 — fast follow
@@ -68,7 +72,7 @@ P1:
 
 ### P2 — architectural insurance (design for, don't build)
 
-- Images (`public.png`/`public.jpeg`) and files via chunked frames — frame header already carries `content_type` and chunk fields.
+- Arbitrary files via the chunked frames images already use (PROTOCOL §8.3).
 - Multi-device pairing table with per-device keys — pairing store is already keyed by device ID.
 - macOS agent — core is platform-free; only the shell is new.
 
@@ -87,6 +91,6 @@ Lagging: App Store rating ≥ 4.5; GitHub stars as portfolio signal (target 500 
 
 - **Phase 1 (~2 weeks of sessions)**: core + pairing + iPhone→PC + Windows agent + keyboard pull behind flag. TestFlight.
 - **Phase 2 (~1 week)**: polish, failure states, R10–R12, App Store submission.
-- **Phase 3**: images/files, multi-PC.
+- **Phase 3**: files, multi-PC.
 - **Phase 4 (only if pulled by users)**: optional self-hosted relay for off-LAN — separate opt-in trust model.
 - External clock: Apple's own solution lands fall 2027 (dev beta) / ~2028 public, likely EU-only. AirClip's window is now through at least mid-2027, and globally beyond that.

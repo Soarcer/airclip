@@ -64,4 +64,4 @@ Toolchain note: the crypto dependencies (active since T-02) need Rust ≥ 1.85 f
 - Don't switch discovery to UDP broadcast. mDNS was chosen deliberately (ADR-4); iOS local-network permission covers both, and mDNS gives us named services and interface handling for free.
 - Don't use `NSUserDefaults`/plist for keys on iOS or DPAPI-unprotected files on Windows. Identity keys: iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), Windows DPAPI per-user.
 - Don't make the keyboard extension open network connections at load time. It fetches on explicit user tap only (App Review risk + latency budget, see IOS-PLATFORM-NOTES.md §5).
-- Don't expand clipboard type support beyond `public.utf8-plain-text` + `public.url` in Phase 1.
+- Don't expand clipboard type support beyond text, URL, PNG and JPEG in Phase 1 (ADR-11). Images are never staged and never loaded in the keyboard extension.

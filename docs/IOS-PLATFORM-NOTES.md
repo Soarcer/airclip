@@ -7,7 +7,8 @@ Every constraint here is load-bearing for the design. Read before proposing iOS 
 - **No background clipboard reads. Period.** `UIPasteboard.general` is readable only by a foregrounded process (app, or an extension in its active window of execution). There is no entitlement, no background mode, no workaround. This is why AirClip has no "continuous sync" and why iPhone→PC is trigger-based.
 - **Paste permission chip (iOS 16+):** first programmatic read shows "Allow Paste from <app>?" per source-app. For the Beam intent via Shortcuts, the user can set **Shortcuts → (i) → Allow "Paste" → Always**, making subsequent Action Button sends promptless. Onboarding must walk the user through this once — it's the difference between magic and nagware.
 - `UIPasteboard.detectedPatterns` allows checking *whether* the clipboard has URLs/text without triggering the chip — use it to short-circuit "clipboard empty" errors before reading.
-- **Writing** to the pasteboard is unrestricted from foreground app context. The keyboard extension deliberately never writes the pasteboard — it inserts text via `textDocumentProxy`, which avoids both the banner and any review ambiguity.
+- **Writing** to the pasteboard is unrestricted from foreground app context. The app writes clips the PC sends (§4, PROTOCOL §8.4): text as `string`, URLs as `url`, images as raw `public.png`/`public.jpeg` data. The keyboard extension deliberately never writes the pasteboard — it inserts text via `textDocumentProxy`, which avoids both the banner and any review ambiguity.
+- `hasImages` is banner-free like `hasStrings`. Photos from the camera are HEIC, which Windows cannot paste, so the app converts them to JPEG before sending (ADR-11).
 
 ## 2. App Intents / Action Button / Back Tap
 
@@ -25,6 +26,7 @@ Every constraint here is load-bearing for the design. Read before proposing iOS 
 ## 4. Background execution (what little exists)
 
 - No persistent sockets in background. Sessions are ephemeral by design (§2 of PROTOCOL: reconnect is one round trip + crypto, ~30–80 ms on LAN — don't fight iOS to keep sockets alive).
+- **Foreground receive (ADR-10).** While the app is active it holds one connection to the PC (HOLD, PROTOCOL §8.4) so the PC can send. It is opened on `scenePhase == .active` and closed on anything else. iOS would suspend it within seconds anyway, and closing it promptly lets the PC switch to its outbox. No background mode is used or needed.
 - `BGAppRefreshTask` is discretionary and useless for real-time; not used.
 - Local Push Connectivity entitlement (`NEAppPushProvider`) allows a LAN-maintained connection for *notifications* — this is the only sanctioned "always-on LAN" mechanism. Restricted entitlement, hotel/enterprise-Wi-Fi intent, approval unlikely for a clipboard app. Parked: revisit for Phase 3 "PC pushed a clip" notifications. Do not architect around getting it.
 

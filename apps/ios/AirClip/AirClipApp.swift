@@ -41,6 +41,7 @@ final class Launcher: ObservableObject {
 
 struct RootView: View {
     @EnvironmentObject private var core: CoreController
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         TabView {
@@ -51,7 +52,15 @@ struct RootView: View {
         }
         // Addresses go stale when the phone changes network, so re-browse on foreground
         // rather than trusting whatever was found at launch.
-        .onAppear { core.refreshDiscovery() }
+        .onAppear {
+            core.refreshDiscovery()
+            core.setForeground(scenePhase == .active)
+        }
+        // The PC can only send to us while we hold a connection, and iOS only lets us
+        // hold one in the foreground (PROTOCOL §8.4, IOS-PLATFORM-NOTES §4).
+        .onChange(of: scenePhase) { _, phase in
+            core.setForeground(phase == .active)
+        }
     }
 }
 

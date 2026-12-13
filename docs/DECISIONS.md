@@ -18,7 +18,8 @@ Format: context → decision → consequences. Newest last. Amend by superseding
 
 **Context.** iOS cannot run a background listener; the PC can trivially run one. Bidirectional dialing doubles firewall/NAT surface and handshake code paths.
 **Decision.** Single direction of dialing: phone → PC. PC never connects to the phone. PC→iPhone content moves by phone-initiated pull (stage list/get).
-**Consequences.** One inbound firewall rule (installer adds it), one server loop, simpler session code. Real-time PC→phone push is impossible — by iOS rules it effectively was anyway; the keyboard-pull UX turns this constraint into a feature.
+**Consequences.** One inbound firewall rule (installer adds it), one server loop, simpler session code. Real-time PC→phone push while the app is closed is impossible by iOS rules; the keyboard-pull UX covers that case.
+**Amended (ADR-10).** The dial direction is unchanged, but the PC may now *send* on a connection the foreground app opened and marked with HOLD, so either side can initiate a transfer.
 
 ## ADR-4: mDNS/DNS-SD discovery (not UDP broadcast, not static IP)
 
@@ -55,3 +56,21 @@ Format: context → decision → consequences. Newest last. Amend by superseding
 **Context.** Working title was ClipBeam; maintainer selected AirClip for launch. "Air"-prefixed names sit close to Apple's mark family (AirDrop, AirPlay, AirTag).
 **Decision.** Rename everything — crates, bundle IDs (`com.narrion.airclip`), mDNS service (`_airclip._tcp`), URL scheme (`airclip://`), wire magic (`ACP1`) — pre-launch, while nothing is shipped. Trademark clearance is an open SPEC item; "ClipBeam" retained as fallback name.
 **Consequences.** Clean, consistent identifiers from day one; a rename after launch would have required protocol magic/service-type migration shims.
+
+## ADR-10: PC-initiated send over a phone-held connection
+
+**Context.** Users want to send from the PC as readily as from the phone. iOS will not keep a listening socket or an idle connection alive for a backgrounded app; keeping the app open to receive is acceptable. The PC agent always runs.
+**Decision.** While the iOS app is in the foreground it dials the PC (ADR-3 unchanged) and sends HOLD (PROTOCOL §8.4). The PC may push `CLIP_PUSH`/`CLIP_BEGIN` on that connection only; the phone closes any unheld push. The phone pings every 20 s and drops the channel after 40 s of silence or when the app leaves the foreground. A PC send with no held connection waits in a one-slot outbox for 10 minutes and goes out on the next HOLD. Sends happen only on explicit user action on the PC (tray item or Ctrl+Alt+Shift+C), never automatically from the clipboard watcher.
+**Rejected.**
+- *Phone runs an `NWListener`, PC dials.* Same foreground-only reach, but adds a second dial direction, a firewall path on the phone side, and phone-address tracking.
+- *APNs.* Needs a server and Apple's cloud, which breaks ADR-2.
+- *Background modes (audio/VoIP/location) to keep a socket alive.* App Review rejection, and dishonest.
+- *Local Push Connectivity entitlement.* Restricted, approval unlikely for a clipboard app (IOS-PLATFORM-NOTES §4).
+- *Polling the stage list.* Higher latency, and still needs the app open.
+**Consequences.** One idle encrypted socket while the app is open; no new trust surface. A send to a closed app arrives when the user next opens it, within 10 minutes. The app writes received clips to the pasteboard. ADR-7 still holds for the keyboard, which never writes the pasteboard.
+
+## ADR-11: Images in Phase 1 (PNG and JPEG)
+
+**Context.** SPEC originally deferred images to Phase 3. They are now a Phase 1 requirement in both directions.
+**Decision.** `ContentType` gains PNG (3) and JPEG (4), at most 16 MiB, carried as `CLIP_BEGIN` + contiguous `CLIP_CHUNK`s of ≤ 256 KiB inside the same AEAD channel (PROTOCOL §8.3). The receiver checks magic bytes before acknowledging. Images are never staged: the stage ring stays text-only, so the keyboard's memory budget is untouched. The iPhone converts HEIC to JPEG and downsizes anything over the limit. Windows writes `CF_DIB` plus the raw `PNG`/`JFIF` format, applies EXIF orientation, and reads images as `PNG`, else `CF_DIBV5`/`CF_DIB` re-encoded to PNG. Image beaming is app-only for now. The intent extension stays text-only until its peak memory is measured on a device.
+**Consequences.** One new dependency on Windows (`image`, PNG/JPEG/BMP codecs only, with decode limits). Files and other types reuse the chunked frames later without a wire change.
