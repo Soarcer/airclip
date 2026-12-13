@@ -34,7 +34,8 @@ impl OwnWriteGuard {
 #[cfg(windows)]
 #[allow(unused_imports)] // get_text is used by the watcher thread and by tests
 pub use win::{
-    get_image, get_text, read_for_send, set_image, set_text, spawn_watcher, ClipboardEvent,
+    get_image, get_text, read_for_send, restore, set_image, set_text, snapshot, spawn_watcher,
+    ClipboardEvent, Snapshot,
 };
 
 #[cfg(windows)]
@@ -294,6 +295,52 @@ mod win {
                 Ok(Some((ContentType::classify(&text), text.into_bytes())))
             }
             _ => get_image(),
+        }
+    }
+
+    /// The clipboard as it was, for Undo after an arrival overwrote it. Raw DIB bytes
+    /// rather than PNG, so taking one costs a copy, not an encode.
+    pub enum Snapshot {
+        Text(String),
+        Dib(Vec<u8>),
+    }
+
+    /// Snapshots stop here; a bigger bitmap is simply not undoable.
+    const SNAPSHOT_CAP: usize = 64 * 1024 * 1024;
+
+    pub fn snapshot() -> Option<Snapshot> {
+        if let Ok(Some(t)) = get_text() {
+            return Some(Snapshot::Text(t));
+        }
+        // SAFETY: no preconditions.
+        if unsafe { IsClipboardFormatAvailable(CF_DIB) }.is_err() {
+            return None;
+        }
+        let _lock = ClipboardLock::acquire().ok()?;
+        // SAFETY: the clipboard is open on this thread.
+        unsafe { read_global(CF_DIB, SNAPSHOT_CAP) }
+            .ok()
+            .flatten()
+            .map(Snapshot::Dib)
+    }
+
+    pub fn restore(snapshot: &Snapshot, guard: &OwnWriteGuard) -> Result<u32> {
+        match snapshot {
+            Snapshot::Text(t) => set_text(t, guard),
+            Snapshot::Dib(dib) => {
+                {
+                    let _lock = ClipboardLock::acquire()?;
+                    // SAFETY: the clipboard is open on this thread.
+                    unsafe {
+                        EmptyClipboard()?;
+                        put_global(CF_DIB, dib)?;
+                    }
+                }
+                // SAFETY: no preconditions.
+                let seq = unsafe { GetClipboardSequenceNumber() };
+                guard.record(seq);
+                Ok(seq)
+            }
         }
     }
 

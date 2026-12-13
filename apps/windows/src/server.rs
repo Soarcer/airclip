@@ -290,6 +290,11 @@ impl AgentState {
         }
     }
 
+    /// Cancel a queued send (toast "Cancel" action). True if there was one.
+    pub fn cancel_outbox(&self) -> bool {
+        self.outbox.lock().unwrap().take().is_some()
+    }
+
     /// Where "Get from PC" reads when nothing is queued. The Windows shell installs a
     /// live clipboard reader; without one the newest staged clip answers.
     pub fn set_clipboard_source(&self, source: ClipboardSource) {
@@ -1236,5 +1241,14 @@ mod tests {
             fetch_once(&phone, &state, addr).await,
             Err(airclip_core::client::ClientError::Paused)
         );
+    }
+
+    #[test]
+    fn cancel_empties_the_outbox() {
+        let (_, _, state) = established();
+        assert!(!state.cancel_outbox());
+        state.send_to_phone(ContentType::Text, b"x".to_vec());
+        assert!(state.cancel_outbox());
+        assert!(state.outbox.lock().unwrap().is_none());
     }
 }

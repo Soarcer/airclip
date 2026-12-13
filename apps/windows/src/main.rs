@@ -7,6 +7,8 @@
 // compile (and are unit-tested) so CI can check the agent on Linux.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(windows)]
+mod arrival;
 mod clipboard;
 mod image_clip;
 mod keystore;
@@ -144,7 +146,14 @@ fn run_shell(
     open_now: bool,
     tip_rx: std::sync::mpsc::Receiver<String>,
 ) -> Result<()> {
-    let commands = match tray::spawn_tray(state.is_paused(), tray::is_autostart_enabled(), tip_rx) {
+    let paste_on_arrival = tray::is_paste_on_arrival();
+    arrival::PASTE_ON_ARRIVAL.store(paste_on_arrival, std::sync::atomic::Ordering::Relaxed);
+    let toggles = tray::TrayToggles {
+        paused: state.is_paused(),
+        paste_on_arrival,
+        autostart: tray::is_autostart_enabled(),
+    };
+    let commands = match tray::spawn_tray(toggles, tip_rx) {
         Ok(v) => v,
         Err(e) => {
             // A missing notification area shouldn't kill the agent — it still serves
@@ -189,6 +198,12 @@ fn run_shell(
                     .set_status(if p { tray::Status::Paused } else { idle_status }, None);
             }
             tray::TrayCommand::SendToPhone => send_clipboard_to_phone(&state),
+            tray::TrayCommand::SetPasteOnArrival(on) => {
+                arrival::PASTE_ON_ARRIVAL.store(on, std::sync::atomic::Ordering::Relaxed);
+                if let Err(e) = tray::set_paste_on_arrival(on) {
+                    tracing::warn!(error = %e, "could not save the paste setting");
+                }
+            }
             tray::TrayCommand::SetAutostart(on) => {
                 if let Err(e) = tray::set_autostart(on) {
                     tracing::warn!(error = %e, "autostart toggle failed");
@@ -364,56 +379,14 @@ fn handle_agent_event(event: AgentEvent, guard: &clipboard::OwnWriteGuard) {
             source_name,
             content_type,
         } => {
-            if content_type.is_image() {
-                #[cfg(windows)]
-                {
-                    match clipboard::set_image(content_type, &body, guard) {
-                        Ok(_) => tracing::info!(
-                            bytes = body.len(),
-                            ?content_type,
-                            "clipboard image updated"
-                        ),
-                        Err(e) => tracing::warn!(error = %e, "failed to set clipboard image"),
-                    }
-                    let what = if content_type == ContentType::Png {
-                        "PNG"
-                    } else {
-                        "JPEG"
-                    };
-                    let detail = format!("{what}, {} — paste anywhere", human_size(body.len()));
-                    if let Err(e) = toast::show(&format!("🖼 Image from {source_name}"), &detail)
-                    {
-                        tracing::debug!(error = %e, "toast failed (AUMID not registered?)");
-                    }
-                }
-                #[cfg(not(windows))]
+            #[cfg(windows)]
+            arrival::deliver(content_type, &body, &source_name, guard);
+            #[cfg(not(windows))]
+            {
+                let _ = (&source_name, guard);
                 tracing::info!(
                     bytes = body.len(),
                     ?content_type,
-                    "image received (no clipboard on this platform)"
-                );
-                return;
-            }
-            // Phase 1 writes both Text and Url as CF_UNICODETEXT; PROTOCOL §8.1 also
-            // wants CFSTR_INETURL set for Url, which lands with the richer paste work.
-            tracing::debug!(?content_type, "writing clip to clipboard");
-            let text = String::from_utf8_lossy(&body).into_owned();
-            #[cfg(windows)]
-            {
-                match clipboard::set_text(&text, guard) {
-                    Ok(_) => tracing::info!(bytes = body.len(), "clipboard updated"),
-                    Err(e) => tracing::warn!(error = %e, "failed to set clipboard"),
-                }
-                let preview = toast::toast_preview(&text);
-                if let Err(e) = toast::show_clip_arrived(&preview, &source_name) {
-                    tracing::debug!(error = %e, "toast failed (AUMID not registered?)");
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = (&text, &source_name, guard);
-                tracing::info!(
-                    bytes = body.len(),
                     "clip received (no clipboard on this platform)"
                 );
             }
@@ -471,10 +444,7 @@ fn send_clipboard_to_phone(state: &AgentState) {
     let size = body.len();
     match state.send_to_phone(content_type, body) {
         server::SendOutcome::Pushing { .. } => {}
-        server::SendOutcome::Queued => notify(
-            "Waiting for your iPhone",
-            "Open AirClip on the iPhone within 10 minutes to receive it.",
-        ),
+        server::SendOutcome::Queued => queued_toast(state),
         server::SendOutcome::Paused => {
             notify("AirClip is paused", "Resume from the tray menu to send.")
         }
@@ -489,6 +459,29 @@ fn send_clipboard_to_phone(state: &AgentState) {
         server::SendOutcome::Invalid => {
             notify("Couldn't send", "The clipboard content looks damaged.")
         }
+    }
+}
+
+/// "Waiting for your iPhone", with a Cancel button that empties the outbox.
+fn queued_toast(state: &AgentState) {
+    const TITLE: &str = "Waiting for your iPhone";
+    const BODY: &str = "Open AirClip on the iPhone, or press Get from PC, within 10 minutes.";
+    #[cfg(windows)]
+    {
+        let state = state.clone();
+        let shown = toast::show_with_actions(TITLE, BODY, &[("Cancel", "cancel")], move |arg| {
+            if arg == "cancel" && state.cancel_outbox() {
+                tracing::info!("queued send cancelled");
+            }
+        });
+        if let Err(e) = shown {
+            tracing::debug!(error = %e, "toast failed (AUMID not registered?)");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        notify(TITLE, BODY);
     }
 }
 

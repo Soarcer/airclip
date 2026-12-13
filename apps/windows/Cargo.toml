@@ -40,6 +40,8 @@ windows = { version = "0.62", features = [
     "Win32_Security_Cryptography",
     "UI_Notifications",
     "Data_Xml_Dom",
+    "Foundation",                    # toast Activated handlers
+    "Win32_UI_Shell",                # ShellExecuteW for the toast's "Open link"
 ] }
 # Autostart toggle. Saves ~60 lines of unsafe RegSetValueExW/RegQueryValueExW plumbing
 # for the one HKCU\...\Run value we own; same Microsoft `windows-rs` family.

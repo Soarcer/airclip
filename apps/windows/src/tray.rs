@@ -1,6 +1,7 @@
 //! T-12 — tray icon, menu, autostart, single-instance (SPEC R8).
 //!
-//! Menu: Pair new iPhone · Pause beaming · Start with Windows · Quit.
+//! Menu: Send clipboard to iPhone · Pair new iPhone · Pause beaming · Paste arriving clips
+//! · Start with Windows · Quit.
 //! Autostart is the `HKCU\...\Run` value "AirClip"; single-instance is a named mutex so a
 //! second launch (e.g. from the Start menu) exits instead of fighting over the port.
 //!
@@ -60,8 +61,18 @@ pub enum TrayCommand {
     /// Menu item or global hotkey: send the current clipboard to the iPhone (§8.4).
     SendToPhone,
     SetPaused(bool),
+    /// Press Ctrl+V for the user after a clip from the phone lands.
+    SetPasteOnArrival(bool),
     SetAutostart(bool),
     Quit,
+}
+
+/// Check-item states the tray starts with.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrayToggles {
+    pub paused: bool,
+    pub paste_on_arrival: bool,
+    pub autostart: bool,
 }
 
 /// 32×32 RGBA tray icon, generated rather than shipped as a file so the binary has no
@@ -98,7 +109,10 @@ pub fn icon_rgba() -> (Vec<u8>, u32, u32) {
 }
 
 #[cfg(windows)]
-pub use win::{is_autostart_enabled, set_autostart, spawn_tray, SingleInstance, TrayHandle};
+pub use win::{
+    is_autostart_enabled, is_paste_on_arrival, set_autostart, set_paste_on_arrival, spawn_tray,
+    SingleInstance, TrayHandle,
+};
 
 #[cfg(windows)]
 mod win {
@@ -166,6 +180,25 @@ mod win {
             .is_ok()
     }
 
+    /// Preferences, never secrets: `HKCU\Software\AirClip`.
+    const PREFS_KEY: &str = r"Software\AirClip";
+    const PASTE_ON_ARRIVAL: &str = "PasteOnArrival";
+
+    pub fn is_paste_on_arrival() -> bool {
+        windows_registry::CURRENT_USER
+            .open(PREFS_KEY)
+            .and_then(|k| k.get_u32(PASTE_ON_ARRIVAL))
+            .map(|v| v != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn set_paste_on_arrival(on: bool) -> Result<()> {
+        windows_registry::CURRENT_USER
+            .create(PREFS_KEY)?
+            .set_u32(PASTE_ON_ARRIVAL, u32::from(on))?;
+        Ok(())
+    }
+
     pub fn set_autostart(enabled: bool) -> Result<()> {
         let key = run_key()?;
         if enabled {
@@ -202,8 +235,7 @@ mod win {
     /// The tray icon *and* its message loop must live on the same thread — Win32
     /// delivers notification-area callbacks to the creating thread's message queue.
     pub fn spawn_tray(
-        initial_paused: bool,
-        initial_autostart: bool,
+        initial: TrayToggles,
         tip_rx: mpsc::Receiver<String>,
     ) -> Result<mpsc::Receiver<TrayCommand>> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<TrayCommand>();
@@ -229,15 +261,22 @@ mod win {
                     None,
                 );
                 let pair = MenuItem::new("Pair new iPhone…", true, None);
-                let pause = CheckMenuItem::new("Pause beaming", true, initial_paused, None);
+                let pause = CheckMenuItem::new("Pause beaming", true, initial.paused, None);
+                let paste = CheckMenuItem::new(
+                    "Paste arriving clips automatically",
+                    true,
+                    initial.paste_on_arrival,
+                    None,
+                );
                 let autostart =
-                    CheckMenuItem::new("Start with Windows", true, initial_autostart, None);
+                    CheckMenuItem::new("Start with Windows", true, initial.autostart, None);
                 let quit = MenuItem::new("Quit AirClip", true, None);
 
                 let ids = MenuIds {
                     send: send.id().clone(),
                     pair: pair.id().clone(),
                     pause: pause.id().clone(),
+                    paste: paste.id().clone(),
                     autostart: autostart.id().clone(),
                     quit: quit.id().clone(),
                 };
@@ -248,6 +287,7 @@ mod win {
                     menu.append(&pair)?;
                     menu.append(&PredefinedMenuItem::separator())?;
                     menu.append(&pause)?;
+                    menu.append(&paste)?;
                     menu.append(&autostart)?;
                     menu.append(&PredefinedMenuItem::separator())?;
                     menu.append(&quit)?;
@@ -285,15 +325,14 @@ mod win {
 
                 // Menu events arrive on a global channel; translate to commands.
                 let menu_rx = MenuEvent::receiver();
-                let mut paused = initial_paused;
-                let mut autostart_on = initial_autostart;
+                let mut toggles = initial;
 
                 // SAFETY: standard message pump on the thread that owns the tray icon.
                 let mut msg = MSG::default();
                 loop {
                     // Drain any pending menu/tooltip work before blocking again.
                     while let Ok(ev) = menu_rx.try_recv() {
-                        let cmd = classify_menu_event(&ev.id, &ids, &mut paused, &mut autostart_on);
+                        let cmd = classify_menu_event(&ev.id, &ids, &mut toggles);
                         if let Some(cmd) = cmd {
                             let quitting = cmd == TrayCommand::Quit;
                             if cmd_tx.send(cmd).is_err() || quitting {
@@ -341,6 +380,7 @@ mod win {
         send: MenuId,
         pair: MenuId,
         pause: MenuId,
+        paste: MenuId,
         autostart: MenuId,
         quit: MenuId,
     }
@@ -350,13 +390,13 @@ mod win {
     fn classify_menu_event(
         clicked: &MenuId,
         ids: &MenuIds,
-        paused_state: &mut bool,
-        autostart_state: &mut bool,
+        t: &mut TrayToggles,
     ) -> Option<TrayCommand> {
         let MenuIds {
             send,
             pair,
             pause,
+            paste,
             autostart,
             quit,
         } = ids;
@@ -365,11 +405,14 @@ mod win {
         } else if clicked == pair {
             Some(TrayCommand::OpenPairing)
         } else if clicked == pause {
-            *paused_state = !*paused_state;
-            Some(TrayCommand::SetPaused(*paused_state))
+            t.paused = !t.paused;
+            Some(TrayCommand::SetPaused(t.paused))
+        } else if clicked == paste {
+            t.paste_on_arrival = !t.paste_on_arrival;
+            Some(TrayCommand::SetPasteOnArrival(t.paste_on_arrival))
         } else if clicked == autostart {
-            *autostart_state = !*autostart_state;
-            Some(TrayCommand::SetAutostart(*autostart_state))
+            t.autostart = !t.autostart;
+            Some(TrayCommand::SetAutostart(t.autostart))
         } else if clicked == quit {
             Some(TrayCommand::Quit)
         } else {
