@@ -17,6 +17,8 @@ serde_json = "1.0"
 hex.workspace = true
 anyhow = "1.0"
 if-addrs = "0.15"          # enumerate local IPv4/IPv6 for the pairing QR (PROTOCOL §7.1)
+# Pure Rust; the QR grid and its tests run on every host, only the egui rendering is Windows-only.
+qrcode = "0.14"
 
 # Windows-only integration (T-10..T-13). cfg-gated so the workspace
 # builds on non-Windows hosts for core development.
@@ -42,4 +44,3 @@ egui = "0.35"
 # collide with 0.62 here. Also drops ~40 crates — ADR-6 wants the agent dependency-light
 # and SPEC R8 caps the installer at 6 MB.
 eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts"] }
-qrcode = "0.14"

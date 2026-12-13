@@ -125,6 +125,7 @@ pub fn pairing_url(
 pub type SharedView = Arc<Mutex<PairingView>>;
 
 /// Render the QR grid as an egui texture.
+#[cfg(windows)]
 ///
 /// Nearest-neighbour scaling with an integer module size: QR codes must not be
 /// interpolated, or the scanner sees blurred module edges and fails to lock on.
@@ -147,12 +148,14 @@ fn qr_texture(ctx: &egui::Context, grid: &QrGrid) -> egui::TextureHandle {
     ctx.load_texture("airclip-qr", image, egui::TextureOptions::NEAREST)
 }
 
+#[cfg(windows)]
 struct PairingApp {
     view: SharedView,
     qr: Option<egui::TextureHandle>,
     last_url: String,
 }
 
+#[cfg(windows)]
 impl eframe::App for PairingApp {
     // eframe 0.35 hands the root `Ui` directly; there is no `update`/CentralPanel step.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -221,6 +224,7 @@ impl eframe::App for PairingApp {
 
 /// Open the pairing window. Blocks until the user closes it, so it must run on the
 /// main thread.
+#[cfg(windows)]
 pub fn run(view: SharedView) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

@@ -3,6 +3,10 @@
 //! `--simulate-peer <qr-url>` runs an in-process phone-role core against a running agent
 //! for end-to-end testing without an iPhone (docs/PHASE-1-TASKS.md T-10).
 
+// Tray, toast and clipboard items are only wired up on Windows; elsewhere they still
+// compile (and are unit-tested) so CI can check the agent on Linux.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 mod clipboard;
 mod keystore;
 mod pairing_window;
@@ -279,6 +283,7 @@ async fn start_services(
     // Event pump: apply core events to the Windows shell, and mirror pairing progress
     // into the window's shared view.
     let view_for_events = pairing_view.clone();
+    #[cfg(windows)]
     let state_for_events = state.clone();
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
