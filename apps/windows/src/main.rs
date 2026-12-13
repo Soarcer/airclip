@@ -175,7 +175,7 @@ fn run_shell(
                 }
             }
             tray::TrayCommand::SetPaused(p) => {
-                *state.paused.lock().unwrap() = p;
+                state.set_paused(p);
                 tracing::info!(paused = p, "beaming pause toggled");
                 state
                     .tray()
@@ -188,6 +188,8 @@ fn run_shell(
             }
             tray::TrayCommand::Quit => {
                 tracing::info!("quit requested from tray");
+                // PROTOCOL §8.2: staged clips never outlive the session that held them.
+                state.stage.lock().unwrap().clear();
                 return Ok(());
             }
         }
@@ -263,16 +265,12 @@ async fn start_services(
     // Clipboard watcher → stage ring (SPEC R5).
     #[cfg(windows)]
     {
-        let stage = state.stage.clone();
-        match clipboard::spawn_watcher(clipboard::OwnWriteGuard::default()) {
+        let watch_state = state.clone();
+        match clipboard::spawn_watcher(state.clipboard_guard.clone()) {
             Ok(watch_rx) => {
                 std::thread::spawn(move || {
                     for ev in watch_rx {
-                        let mut ring = stage.lock().unwrap();
-                        match ring.push(ev.content_type, ev.body, server::now_ms()) {
-                            Ok(_) => tracing::debug!(staged = ring.len(), "staged local clip"),
-                            Err(e) => tracing::debug!(error = %e, "clip not staged"),
-                        }
+                        watch_state.stage_local_clip(ev.content_type, ev.body, server::now_ms());
                     }
                 });
             }
@@ -285,6 +283,7 @@ async fn start_services(
     let view_for_events = pairing_view.clone();
     #[cfg(windows)]
     let state_for_events = state.clone();
+    let guard = state.clipboard_guard.clone();
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             #[cfg(windows)]
@@ -319,7 +318,7 @@ async fn start_services(
                 }
                 _ => {}
             }
-            handle_agent_event(event);
+            handle_agent_event(event, &guard);
         }
     });
 
@@ -334,7 +333,7 @@ async fn start_services(
     })
 }
 
-fn handle_agent_event(event: AgentEvent) {
+fn handle_agent_event(event: AgentEvent, guard: &clipboard::OwnWriteGuard) {
     match event {
         AgentEvent::ClipArrived {
             body,
@@ -347,7 +346,7 @@ fn handle_agent_event(event: AgentEvent) {
             let text = String::from_utf8_lossy(&body).into_owned();
             #[cfg(windows)]
             {
-                match clipboard::set_text(&text, &clipboard::OwnWriteGuard::default()) {
+                match clipboard::set_text(&text, guard) {
                     Ok(_) => tracing::info!(bytes = body.len(), "clipboard updated"),
                     Err(e) => tracing::warn!(error = %e, "failed to set clipboard"),
                 }
@@ -358,7 +357,7 @@ fn handle_agent_event(event: AgentEvent) {
             }
             #[cfg(not(windows))]
             {
-                let _ = (&text, &source_name);
+                let _ = (&text, &source_name, guard);
                 tracing::info!(
                     bytes = body.len(),
                     "clip received (no clipboard on this platform)"

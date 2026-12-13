@@ -68,8 +68,13 @@ pub struct AgentState {
     pub peers: Arc<Mutex<Vec<PairingRecord>>>,
     pub keystore: Arc<Keystore>,
     pub events: mpsc::UnboundedSender<AgentEvent>,
-    /// Set by the tray's Pause item (T-12).
+    /// Set by the tray's Pause item (T-12). Change it through [`AgentState::set_paused`],
+    /// which also enforces what pausing means for staged clips.
     pub paused: Arc<Mutex<bool>>,
+    /// Shared by the clipboard watcher and every clipboard write, so the watcher can
+    /// recognise our own writes. One instance per agent: a fresh guard per write is never
+    /// seen by the watcher, and beamed clips would be re-staged and offered back.
+    pub clipboard_guard: crate::clipboard::OwnWriteGuard,
     /// Active pairing token, present only while the pairing window is open.
     pub pairing: Arc<Mutex<Option<PairingOffer>>>,
     /// Port actually bound (may be ephemeral if 49517 was taken).
@@ -117,6 +122,7 @@ impl AgentState {
             keystore,
             events,
             paused: Arc::new(Mutex::new(false)),
+            clipboard_guard: crate::clipboard::OwnWriteGuard::default(),
             pairing: Arc::new(Mutex::new(None)),
             port: Arc::new(Mutex::new(DEFAULT_PORT)),
             #[cfg(windows)]
@@ -127,6 +133,30 @@ impl AgentState {
 
     pub fn is_paused(&self) -> bool {
         *self.paused.lock().unwrap()
+    }
+
+    /// Pause or resume beaming (PROTOCOL §8.2, SPEC R5).
+    ///
+    /// Pausing stops traffic in both directions: inbound clips get ERROR 5, nothing new is
+    /// staged, and the staged ring is wiped so a paused PC offers the phone nothing.
+    pub fn set_paused(&self, paused: bool) {
+        *self.paused.lock().unwrap() = paused;
+        if paused {
+            self.stage.lock().unwrap().clear();
+        }
+    }
+
+    /// Stage a locally copied clip, unless beaming is paused.
+    pub fn stage_local_clip(&self, content_type: ContentType, body: Vec<u8>, now_ms: u64) {
+        if self.is_paused() {
+            tracing::debug!("paused; local clip not staged");
+            return;
+        }
+        let mut ring = self.stage.lock().unwrap();
+        match ring.push(content_type, body, now_ms) {
+            Ok(_) => tracing::debug!(staged = ring.len(), "staged local clip"),
+            Err(e) => tracing::debug!(error = %e, "clip not staged"),
+        }
     }
 
     /// Port the agent actually bound, so a later pairing window advertises the right one.
@@ -404,12 +434,23 @@ fn handle_event(
             });
             Ok(None)
         }
+        // A paused PC answers stage requests as if nothing were staged. The ring is
+        // already cleared on pause; checking here as well closes the window between a
+        // clip being copied and the pause landing.
         SessionEvent::StageListRequested => {
-            let items = state.stage.lock().unwrap().list();
+            let items = if state.is_paused() {
+                Vec::new()
+            } else {
+                state.stage.lock().unwrap().list()
+            };
             Ok(Some(session.send_stage_list(&items)?))
         }
         SessionEvent::StageItemRequested { stage_id } => {
-            let clip = state.stage.lock().unwrap().get(&stage_id).cloned();
+            let clip = if state.is_paused() {
+                None
+            } else {
+                state.stage.lock().unwrap().get(&stage_id).cloned()
+            };
             match clip {
                 Some(c) => Ok(Some(session.send_stage_item(&c)?)),
                 None => {
@@ -442,6 +483,91 @@ fn blake3_hex8(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn peer_of(id: &IdentityKeypair) -> PeerKey {
+        PeerKey {
+            device_id: id.device_id(),
+            public_key: id.public_bytes(),
+        }
+    }
+
+    /// An established phone/PC pair plus an `AgentState` for the PC side.
+    fn established() -> (Session, Session, AgentState) {
+        let phone_id = IdentityKeypair::generate().unwrap();
+        let pc_id = IdentityKeypair::generate().unwrap();
+        let (mut phone, hello) =
+            Session::start_phone(phone_id.clone(), peer_of(&pc_id), NOW).unwrap();
+        let mut pc = Session::new_pc(pc_id.clone(), vec![peer_of(&phone_id)], NOW);
+        let ack = match pc.on_frame(&hello, NOW).as_slice() {
+            [SessionAction::Send(f), SessionAction::Emit(SessionEvent::Established { .. })] => {
+                f.clone()
+            }
+            other => panic!("unexpected PC actions: {other:?}"),
+        };
+        phone.on_frame(&ack, NOW);
+        assert!(phone.is_established() && pc.is_established());
+
+        let dir = std::env::temp_dir().join(format!(
+            "airclip-agent-test-{}-{}",
+            std::process::id(),
+            short_hash(&pc_id.public_bytes())
+        ));
+        let keystore = Arc::new(Keystore::at(dir).unwrap());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let state = AgentState::new(pc_id, "pc".into(), keystore, Vec::new(), tx);
+        (phone, pc, state)
+    }
+
+    /// Phone asks for the stage list; the agent answers through `handle_event`.
+    fn phone_sees_stage(phone: &mut Session, pc: &mut Session, state: &AgentState) -> usize {
+        let req = phone.request_stage_list().unwrap();
+        let event = match pc.on_frame(&req, NOW).as_slice() {
+            [SessionAction::Emit(e)] => e.clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        let reply = handle_event(event, pc, state, &mut None)
+            .unwrap()
+            .expect("stage list reply");
+        match phone.on_frame(&reply, NOW).as_slice() {
+            [SessionAction::Emit(SessionEvent::StageList(l))] => l.len(),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pause_clears_and_blocks_staging() {
+        let (mut phone, mut pc, state) = established();
+        state.stage_local_clip(ContentType::Text, b"one".to_vec(), NOW);
+        state.stage_local_clip(ContentType::Text, b"two".to_vec(), NOW + 1);
+        assert_eq!(phone_sees_stage(&mut phone, &mut pc, &state), 2);
+
+        state.set_paused(true);
+        assert!(
+            state.stage.lock().unwrap().list().is_empty(),
+            "pause wipes the ring"
+        );
+        state.stage_local_clip(ContentType::Text, b"three".to_vec(), NOW + 2);
+        assert!(
+            state.stage.lock().unwrap().list().is_empty(),
+            "nothing staged while paused"
+        );
+        assert_eq!(phone_sees_stage(&mut phone, &mut pc, &state), 0);
+
+        state.set_paused(false);
+        state.stage_local_clip(ContentType::Text, b"four".to_vec(), NOW + 3);
+        assert_eq!(phone_sees_stage(&mut phone, &mut pc, &state), 1);
+    }
+
+    #[test]
+    fn paused_agent_hides_a_clip_staged_before_the_flag_landed() {
+        let (mut phone, mut pc, state) = established();
+        state.stage_local_clip(ContentType::Text, b"late".to_vec(), NOW);
+        // Simulate the race: flag set without going through set_paused.
+        *state.paused.lock().unwrap() = true;
+        assert_eq!(phone_sees_stage(&mut phone, &mut pc, &state), 0);
+    }
 
     #[test]
     fn rate_limiter_bans_after_threshold() {
