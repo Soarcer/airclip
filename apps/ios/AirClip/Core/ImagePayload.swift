@@ -7,7 +7,7 @@ enum ImagePayload {
     /// MAX_IMAGE_CLIP in PROTOCOL §3.
     static let maxBytes = 16 * 1024 * 1024
 
-    struct Encoded {
+    struct Encoded: Sendable {
         let data: Data
         let type: FfiContentType
     }

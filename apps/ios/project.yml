@@ -7,8 +7,10 @@
 #
 #   brew install xcodegen && cd apps/ios && xcodegen generate
 #
-# Extension targets (AirClipSendIntent, AirClipKeyboard, AirClipShare) are added by
-# T-08/T-09 — declaring them before their sources exist would break the build.
+# AirClipControls holds the iOS 18 Control Center / Lock Screen controls. The App
+# Intents themselves live in AirClip/Shared and run without opening the app; the
+# Action Button and Siri reach them through AirClipShortcuts (app target). Keyboard and
+# share extensions are added by T-08/T-09.
 
 name: AirClip
 options:
@@ -48,6 +50,7 @@ targets:
       # the app fail App Store validation.
       - framework: AirClipCore.xcframework
         embed: false
+      - target: AirClipControls
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.narrion.airclip
@@ -77,3 +80,45 @@ targets:
         NSCameraUsageDescription:
           AirClip uses the camera once, to scan the pairing code shown on your PC.
         ITSAppUsesNonExemptEncryption: false
+
+  AirClipControls:
+    type: app-extension
+    platform: iOS
+    # Controls need iOS 18. An extension may require more than its app: on iOS 17 the
+    # app installs and runs, and the controls simply do not appear.
+    deploymentTarget: "18.0"
+    sources:
+      - path: AirClipControls
+      # The intents and what they call. Nothing app-only (CoreController, views).
+      - path: AirClip/Shared
+      - path: AirClip/Core/CoreHub.swift
+      - path: AirClip/Core/KeychainStore.swift
+      - path: AirClip/Core/ImagePayload.swift
+      - path: Generated
+        excludes:
+          - "*.modulemap"
+          - "*.h"
+    dependencies:
+      - framework: AirClipCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.narrion.airclip.controls
+        PRODUCT_NAME: AirClipControls
+        SWIFT_INCLUDE_PATHS: "$(inherited)"
+        # Same Keychain access group and App Group as the app: the extension reads the
+        # pairing and writes the sync marker.
+        CODE_SIGN_ENTITLEMENTS: AirClipControls/AirClipControls.entitlements
+    info:
+      path: AirClipControls/Info.plist
+      properties:
+        CFBundleDisplayName: AirClip
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        NSBonjourServices:
+          - _airclip._tcp
+        NSLocalNetworkUsageDescription:
+          AirClip talks directly to your PC on this Wi-Fi network. Nothing is sent to the
+          internet or to any server.

@@ -43,11 +43,17 @@ apps/ios/
       CoreController.swift      owns CoreHandle, publishes state to SwiftUI
       KeychainStore.swift       KeystoreDelegate over the Keychain
       LocalNetworkDiscovery.swift  NWBrowser -> add_peer_hint
+      CoreHub.swift             one CoreHandle per process (app + intents)
+      AirClipShortcuts.swift    Siri / Spotlight / Action Button phrases
+    Shared/                     compiled into the app and AirClipControls
+      ClipboardIntents.swift    Sync, Get from PC, Send to PC (ADR-12)
+      ClipboardActions.swift    what those intents do
+      PasteboardWriter.swift    pasteboard write + sync marker
     Views/
-      HomeView.swift            status, beam button, staged clips
+      HomeView.swift            status, beam / get / photo buttons, received clip
       PairView.swift            QR scan -> SAS comparison -> paired
       SettingsView.swift        device id, forget PC, privacy copy
-  AirClipSendIntent/     T-08
+  AirClipControls/       iOS 18 Control Center / Lock Screen controls
   AirClipKeyboard/       T-09
 ```
 

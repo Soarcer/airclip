@@ -74,3 +74,18 @@ Format: context → decision → consequences. Newest last. Amend by superseding
 **Context.** SPEC originally deferred images to Phase 3. They are now a Phase 1 requirement in both directions.
 **Decision.** `ContentType` gains PNG (3) and JPEG (4), at most 16 MiB, carried as `CLIP_BEGIN` + contiguous `CLIP_CHUNK`s of ≤ 256 KiB inside the same AEAD channel (PROTOCOL §8.3). The receiver checks magic bytes before acknowledging. Images are never staged: the stage ring stays text-only, so the keyboard's memory budget is untouched. The iPhone converts HEIC to JPEG and downsizes anything over the limit. Windows writes `CF_DIB` plus the raw `PNG`/`JFIF` format, applies EXIF orientation, and reads images as `PNG`, else `CF_DIBV5`/`CF_DIB` re-encoded to PNG. Image beaming is app-only for now. The intent extension stays text-only until its peak memory is measured on a device.
 **Consequences.** One new dependency on Windows (`image`, PNG/JPEG/BMP codecs only, with decode limits). Files and other types reuse the chunked frames later without a wire change.
+
+## ADR-12: One-press clipboard in both directions without opening the app
+
+**Context.** Even with ADR-10, receiving needed the app open. People want the "copy here, paste there" feel of Universal Clipboard, which no third-party app can have in the background.
+**Decision.**
+- *Pull on demand from the iPhone.* A new `CLIP_REQ` (PROTOCOL §8.5) returns the PC's outbox clip or its live clipboard. It is exposed as App Intents (Get from PC, Send to PC, Sync Clipboard) through App Shortcuts (Siri, Spotlight, Action Button) and iOS 18 controls.
+- *Sync picks the direction.* It compares `UIPasteboard.changeCount` with the value at the last sync.
+- *On the PC:* an opt-in "paste arriving clips" that injects Ctrl+V into the focused app, plus toast actions: Undo, Open link (http/https only), and Cancel for a queued send.
+**Rejected.**
+- *Answering from the stage ring.* It is text-only, so after copying an image it would hand back an older text.
+- *Auto-paste on by default.* Text appearing in whatever window has focus is surprising, and a paired phone gains the power to type.
+- *A custom keyboard as the main PC→phone path.* Full Access friction; iOS 27 reportedly suggests recent clipboard content above the keyboard anyway.
+**Consequences.**
+- A paired phone can read the PC clipboard on demand. Stage pulls already allowed this for text. Pause blocks it, and the PC toasts each fetch.
+- Writing the pasteboard from an intent without UI must be verified on a device (IOS-PLATFORM-NOTES §2).

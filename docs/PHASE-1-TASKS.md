@@ -116,7 +116,8 @@ Full two-device matrix: pair/unpair/re-pair, beam under weak RSSI, PC sleep/wake
       Acceptance is manual and still owed: pair against the real Windows agent, confirm
       the SAS matches, relaunch retains pairing, airplane mode shows unreachable ≤ 3 s.
       All four need a device — see the Mac-access notes in apps/ios/README.md.
-- [ ] T-08 beam paths
+- [~] T-08 beam paths: Send/Get/Sync intents, App Shortcuts and iOS 18 controls are
+      written (ADR-12); the share extension and the on-device matrix are still owed
 - [ ] T-09 keyboard (flagged)
 - [x] T-10 win server + sim-peer — verified: `--simulate-peer` completes pair+beam+pull
 - [x] T-11 win clipboard — watcher + setter, own-write suppression, UTF-16 round trip
@@ -151,3 +152,17 @@ Full two-device matrix: pair/unpair/re-pair, beam under weak RSSI, PC sleep/wake
       photo picker with HEIC→JPEG and downsizing. **Not compiled: needs Xcode.**
 - [ ] Windows runtime check: hotkey, image paste into Paint/Word, screenshot send
 - [ ] Device check: receive while foregrounded, background → outbox → reopen, 12 MP photo
+
+### One press, either direction (2026-12-13, same branch; ADR-12)
+
+- [x] Core: CLIP_REQ (0x27) + ERROR 7, receiver-side image cap, `Connection::fetch`,
+      FFI `fetch_from_pc_await`; session, client, FFI and loopback tests
+- [x] Agent: answers with the outbox, else the live clipboard (no stale stage
+      fallback); fetch toast; tests over TCP
+- [x] Agent: "Paste arriving clips automatically" (Ctrl+V injection, off by default),
+      toast Undo / Open link / Cancel. Type-checked for Windows only
+- [x] iOS: CoreHub, Sync / Get / Send intents, App Shortcuts, AirClipControls (iOS 18),
+      in-app Get from PC. **Not compiled here: needs the macOS CI job or Xcode**
+- [ ] Device: pasteboard write from an intent run without UI; control runs in the
+      extension; Action Button → Sync both ways
+- [ ] Windows: auto-paste into Notepad/Word/browser, Undo, Open link, Cancel

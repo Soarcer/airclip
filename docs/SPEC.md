@@ -61,6 +61,7 @@ P1:
 | R8 | Windows tray agent UX | Tray icon with status (paired/reachable/idle), Pair, Pause, Launch-at-startup toggle, Quit. Installer ≤ 6 MB, no runtime deps, winget-ready manifest. |
 | R14 | PC→iPhone send | Given the iPhone app is in the foreground and paired; when the user picks "Send clipboard to iPhone" or presses Ctrl+Alt+Shift+C on the PC; then the iPhone pasteboard holds the clip and the app shows it, ≤ 1 s p50, and the PC toasts "Sent". If the app is not open, the PC says so and delivers when the app opens within 10 minutes (PROTOCOL §8.4). |
 | R15 | Images both ways | PNG and JPEG up to 16 MiB in both directions via the app (R4 button, photo picker, R14). Windows pastes them in any app; HEIC is converted to JPEG on the phone; portrait photos keep their orientation (ADR-11). |
+| R16 | One press, either direction | Given paired and reachable, with the app closed: "Get from PC" (Action Button, Control Center, Siri or Spotlight) puts the PC's clipboard, text or image, on the iPhone pasteboard ≤ 1.5 s p50. "Sync Clipboard" sends instead when the iPhone copied something since the last sync. On the PC, an optional setting pastes arriving clips into the focused app, and the arrival toast offers Undo (ADR-12). |
 | R9 | Failure states | Unreachable PC → iPhone shows actionable error (notification if intent-triggered, inline if in-app). No silent failures anywhere. |
 
 ### P1 — fast follow

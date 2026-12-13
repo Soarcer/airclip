@@ -87,6 +87,13 @@ struct HomeView: View {
             }
             .disabled(core.isBeaming)
 
+            Button {
+                core.getFromPC()
+            } label: {
+                Label("Get from PC", systemImage: "arrow.down.doc")
+            }
+            .disabled(core.isBeaming)
+
             // Out-of-process picker: no photo-library permission prompt needed.
             PhotosPicker(selection: $photoItem, matching: .images) {
                 Label("Send a photo to PC", systemImage: "photo.on.rectangle")

@@ -53,7 +53,6 @@ final class CoreController: ObservableObject {
     private var isForeground = false
 
     private let handle: CoreHandle
-    private let keychain: KeychainStore
     private var discovery: LocalNetworkDiscovery?
 
     /// Set once and reused; the PC shows this in its pairing window and toasts.
@@ -62,14 +61,12 @@ final class CoreController: ObservableObject {
     }
 
     init() throws {
-        let keychain = KeychainStore()
-        self.keychain = keychain
-
-        // The listener is created before the handle so no event can be missed between
-        // construction and assignment.
-        let relay = EventRelay()
-        handle = try CoreHandle(keystore: keychain, listener: relay)
-        relay.controller = self
+        // Shared with App Intents run while the app is alive, so both use one session
+        // state and one set of peer hints.
+        handle = try CoreHub.shared.coreHandle()
+        CoreHub.shared.relay.setSink { [weak self] event in
+            Task { @MainActor in self?.handle(event: event) }
+        }
 
         refreshPeers()
         startDiscovery()
@@ -291,30 +288,27 @@ final class CoreController: ObservableObject {
     }
 
     private func deliver(contentType: FfiContentType, data: Data, source: String) {
-        let pasteboard = UIPasteboard.general
-        let summary: String
-        var thumbnail: UIImage?
-        switch contentType {
-        case .text:
-            let text = String(decoding: data, as: UTF8.self)
-            pasteboard.string = text
-            summary = text.count > 80 ? String(text.prefix(80)) + "…" : text
-        case .url:
-            let text = String(decoding: data, as: UTF8.self)
-            if let url = URL(string: text) {
-                pasteboard.url = url
-            } else {
-                pasteboard.string = text
-            }
-            summary = text
-        case .png, .jpeg:
-            let type: UTType = contentType == .png ? .png : .jpeg
-            pasteboard.setData(data, forPasteboardType: type.identifier)
-            thumbnail = ImagePayload.thumbnail(data)
-            let kb = data.count / 1024
-            summary = kb >= 1024 ? String(format: "Image, %.1f MB", Double(kb) / 1024) : "Image, \(kb) KB"
-        }
+        let summary = PasteboardWriter.write(contentType, data)
+        let thumbnail = contentType == .png || contentType == .jpeg
+            ? ImagePayload.thumbnail(data)
+            : nil
         lastReceived = ReceivedClip(summary: summary, source: source, thumbnail: thumbnail, at: Date())
+    }
+
+    /// The in-app twin of the "Get from PC" intent. Runs in the app, so a full-size
+    /// image fits where the extension's cap would refuse it.
+    func getFromPC() {
+        isBeaming = true
+        lastError = nil
+        Task {
+            let outcome = await ClipboardActions.getFromPC()
+            isBeaming = false
+            if outcome.ok {
+                lastBeamSummary = outcome.message
+            } else {
+                lastError = outcome.message
+            }
+        }
     }
 
     private func apply(_ result: BeamResult) {
@@ -322,6 +316,7 @@ final class CoreController: ObservableObject {
         case .sent:
             lastBeamSummary = "Sent to \(peerName ?? "your PC")"
             lastError = nil
+            SyncMarker.markSynced()
         case .notPaired:
             lastError = "Pair with your PC first."
         case .unreachable:
@@ -355,7 +350,7 @@ final class CoreController: ObservableObject {
 
     // MARK: - Events from the core
 
-    fileprivate func handle(event: CoreEvent) {
+    func handle(event: CoreEvent) {
         switch event {
         case let .pairingSas(emoji):
             pairingPhase = .confirming(emoji: emoji)
@@ -378,19 +373,5 @@ final class CoreController: ObservableObject {
 
     private static func describe(_ error: Error) -> String {
         (error as? FfiError)?.localizedDescription ?? error.localizedDescription
-    }
-}
-
-/// Bridges the core's callback interface onto the main actor.
-///
-/// Separate from `CoreController` because the core may deliver events from its own
-/// thread, and `CoreEventListener` cannot itself be `@MainActor`.
-private final class EventRelay: CoreEventListener, @unchecked Sendable {
-    weak var controller: CoreController?
-
-    func onEvent(event: CoreEvent) {
-        Task { @MainActor [weak self] in
-            self?.controller?.handle(event: event)
-        }
     }
 }

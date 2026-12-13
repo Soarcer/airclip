@@ -16,6 +16,10 @@ Every constraint here is load-bearing for the design. Read before proposing iOS 
 - Action Button (15 Pro+) maps to a Shortcut; Back Tap (accessibility) can also run it — covers non-Pro devices. Control Center `ControlWidget` (iOS 18+) gives a third entry point sharing the same intent.
 - Intent execution budget is short (seconds) and memory-capped. `beam_text_await` uses a 2 s network timeout and reports a typed failure so Shortcuts shows a real error instead of spinning.
 - Intents can present a confirmation/result snippet — use it for the "✓ Beamed to SAMMAMISH-PC" flash.
+- **Three intents, no app UI (ADR-12):** Sync Clipboard (send if `changeCount` moved since the last sync, else fetch), Get from PC (CLIP_REQ, PROTOCOL §8.5) and Send to PC. They live in `AirClip/Shared`, compiled into the app and the controls extension. `AirClipShortcuts` makes them Siri phrases, Spotlight actions and Action Button choices with no Shortcut to build.
+- **Unverified, check on a device first:** that writing `UIPasteboard` from an intent running without UI reaches the system pasteboard. Reports say it works in `perform()`, but older reports describe extensions without UI writing to a pasteboard nobody else sees. If it fails, the fallback is a user Shortcut: "Get from PC" → "Copy to Clipboard".
+- Which process runs a control's intent (app or widget extension) is not something we rely on. The extension links the core, reads the shared Keychain group, caps fetched images at 6 MiB and refuses to re-encode images. Over those limits it says "Open AirClip".
+- `changeCount` is readable without the paste prompt. The last synced value lives in the App Group's `UserDefaults`: a counter, not a secret.
 
 ## 3. Local network access
 

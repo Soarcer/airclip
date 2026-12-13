@@ -80,7 +80,8 @@ scripts/gen-ios-bindings.sh
 
 ## 6. iOS specifics
 
-- App target: SwiftUI. Screens: Home (status, received clip, Beam button, photo picker, staged clips), Pair (camera + SAS), Settings. While active, `CoreController` runs the receive loop (`receive_next_await` on a detached task, `stop_receiving` on background) and writes what the PC sends to the pasteboard. Local Network permission primed with a pre-prompt explainer before first mDNS browse.
+- App target: SwiftUI. Screens: Home (status, received clip, Beam button, photo picker, staged clips), Pair (camera + SAS), Settings. While active, `CoreController` runs the receive loop (`receive_next_await` on a detached task, `stop_receiving` on background) and writes what the PC sends to the pasteboard.
+- Intents without UI (ADR-12): `AirClip/Shared/ClipboardIntents.swift` (Sync, Get from PC, Send to PC) call `ClipboardActions`, which uses the per-process `CoreHub` handle. `AirClipShortcuts` (app) exposes them to Siri, Spotlight and the Action Button. `AirClipControls` (iOS 18 widget extension) wraps them as Control Center / Lock Screen controls. Local Network permission primed with a pre-prompt explainer before first mDNS browse.
 - Send intent extension: `AppIntent` "Beam Clipboard" — `supportedModes: .background`, reads `UIPasteboard.general` (this triggers the paste-permission chip; user sets "Allow Always" for the Shortcut once), calls `beam_text_await`. Donated so it appears in Spotlight/Action Button picker. Control Center `ControlWidget` wraps the same intent.
 - Keyboard extension: `RequestsOpenAccess = YES` (required for network). UI = single row of staged-clip chips + refresh. Direct `textDocumentProxy.insertText` — never touches the pasteboard, which both avoids the iOS paste banner and is genuinely more private.
 - Share extension: accepts `public.plain-text`/`public.url`, same beam path, closes on ACK.
