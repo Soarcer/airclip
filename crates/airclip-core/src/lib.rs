@@ -58,6 +58,21 @@ pub enum ContentType {
     Url = 2,
 }
 
+impl ContentType {
+    /// Tag text as a URL only when it is nothing but one (PROTOCOL §8.1). Lives here so
+    /// the phone and the PC cannot disagree about what pastes as a link.
+    pub fn classify(text: &str) -> Self {
+        let t = text.trim();
+        if !t.contains(char::is_whitespace)
+            && (t.starts_with("http://") || t.starts_with("https://"))
+        {
+            Self::Url
+        } else {
+            Self::Text
+        }
+    }
+}
+
 impl TryFrom<u8> for ContentType {
     type Error = error::Error;
     fn try_from(v: u8) -> Result<Self, Self::Error> {
@@ -66,5 +81,23 @@ impl TryFrom<u8> for ContentType {
             2 => Ok(Self::Url),
             _ => Err(error::Error::UnknownContentType(v)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContentType;
+
+    #[test]
+    fn classifies_urls_and_text() {
+        let c = ContentType::classify;
+        assert_eq!(c("https://example.com"), ContentType::Url);
+        assert_eq!(c("http://a.b/c?d=e"), ContentType::Url);
+        assert_eq!(c("  https://example.com  "), ContentType::Url);
+        assert_eq!(c("hello world"), ContentType::Text);
+        // A URL inside a sentence is prose, not a link.
+        assert_eq!(c("see https://example.com now"), ContentType::Text);
+        assert_eq!(c("ftp://example.com"), ContentType::Text);
+        assert_eq!(c(""), ContentType::Text);
     }
 }

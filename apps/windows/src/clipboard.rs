@@ -11,6 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
 use airclip_core::ContentType;
 
 /// Retry budget for a contended clipboard (ARCHITECTURE §5: 5 × 50 ms).
@@ -27,16 +28,6 @@ impl OwnWriteGuard {
     }
     pub fn is_own(&self, seq: u32) -> bool {
         *self.0.lock().unwrap() == seq
-    }
-}
-
-/// Tag text as URL or plain text for the wire (PROTOCOL §8.1).
-pub fn classify(text: &str) -> ContentType {
-    let t = text.trim();
-    if !t.contains(char::is_whitespace) && (t.starts_with("http://") || t.starts_with("https://")) {
-        ContentType::Url
-    } else {
-        ContentType::Text
     }
 }
 
@@ -249,7 +240,7 @@ mod win {
                     }
                     match get_text() {
                         Ok(Some(text)) if !text.is_empty() => {
-                            let content_type = classify(&text);
+                            let content_type = ContentType::classify(&text);
                             let ev = ClipboardEvent {
                                 content_type,
                                 body: text.into_bytes(),
@@ -271,18 +262,6 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn classifies_urls_and_text() {
-        assert_eq!(classify("https://example.com"), ContentType::Url);
-        assert_eq!(classify("http://a.b/c?d=e"), ContentType::Url);
-        assert_eq!(classify("  https://example.com  "), ContentType::Url);
-        assert_eq!(classify("hello world"), ContentType::Text);
-        // A URL inside a sentence is prose, not a link.
-        assert_eq!(classify("see https://example.com now"), ContentType::Text);
-        assert_eq!(classify("ftp://example.com"), ContentType::Text);
-        assert_eq!(classify(""), ContentType::Text);
-    }
 
     #[test]
     fn own_write_guard_matches_only_the_recorded_sequence() {

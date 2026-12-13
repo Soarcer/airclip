@@ -362,7 +362,7 @@ impl CoreHandle {
         let timeout = Duration::from_millis(timeout_ms.max(250) as u64);
         // Classify here rather than in the app: the wire type drives how the PC pastes
         // it (PROTOCOL §8.1), so the decision belongs next to the protocol.
-        let content_type = classify(&text);
+        let content_type = ContentType::classify(&text);
 
         let mut reached = None;
         let result = self.runtime.block_on(async {
@@ -487,16 +487,6 @@ impl CoreHandle {
                 self.keystore.store_pairings(json);
             }
         }
-    }
-}
-
-/// Tag text as a URL when it is *only* a URL (PROTOCOL §8.1).
-fn classify(text: &str) -> ContentType {
-    let t = text.trim();
-    if !t.contains(char::is_whitespace) && (t.starts_with("http://") || t.starts_with("https://")) {
-        ContentType::Url
-    } else {
-        ContentType::Text
     }
 }
 
@@ -634,13 +624,6 @@ mod tests {
             h.fetch_stage_item_await("aabb".into(), 500).is_err(),
             "wrong width"
         );
-    }
-
-    #[test]
-    fn content_classification_matches_the_agent() {
-        assert_eq!(classify("https://example.com"), ContentType::Url);
-        assert_eq!(classify("see https://x.com now"), ContentType::Text);
-        assert_eq!(classify("plain text"), ContentType::Text);
     }
 
     #[test]
