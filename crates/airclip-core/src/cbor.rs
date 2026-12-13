@@ -73,8 +73,15 @@ pub struct MapReader {
 }
 
 impl MapReader {
+    /// Parse a payload that must be exactly one CBOR map (PROTOCOL §5). Trailing bytes
+    /// are rejected: they are never produced by a conforming peer, and accepting them
+    /// would let two different byte strings decode to the same message.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
-        let v: Value = ciborium::from_reader(bytes).map_err(cbor_err)?;
+        let mut rest = bytes;
+        let v: Value = ciborium::from_reader(&mut rest).map_err(cbor_err)?;
+        if !rest.is_empty() {
+            return Err(Error::Cbor("trailing bytes after CBOR map".into()));
+        }
         Self::from_value(v)
     }
 
@@ -157,6 +164,19 @@ pub fn int(v: u64) -> Integer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let mut bytes = MapBuilder::new().u64(1, 7).to_vec().unwrap();
+        assert!(MapReader::from_slice(&bytes).is_ok());
+        bytes.push(0x00);
+        assert!(MapReader::from_slice(&bytes).is_err());
+        // A second complete map is trailing data too, not a stream.
+        let second = MapBuilder::new().u64(1, 8).to_vec().unwrap();
+        bytes.pop();
+        bytes.extend_from_slice(&second);
+        assert!(MapReader::from_slice(&bytes).is_err());
+    }
 
     #[test]
     fn round_trips_typed_fields() {

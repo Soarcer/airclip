@@ -67,6 +67,8 @@ All traffic after TCP connect uses one frame format. Integers are little-endian.
 
 Frames with bad magic, unknown type (outside reserved ranges), or length > `MAX_FRAME_LEN` → immediate connection close. Payloads of encrypted frame types (≥ 0x20) are `nonce_ctr (8) ‖ AEAD ciphertext` — see §6.3. Payloads of handshake/pairing types (< 0x20) are plaintext **but contain no secrets**.
 
+Every CBOR payload (the plaintext of handshake/pairing frames, the decrypted plaintext of encrypted ones) is exactly one map with integer keys: duplicate keys or bytes after the map are malformed and close the connection.
+
 ### Frame types
 
 ```
