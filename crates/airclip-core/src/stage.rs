@@ -78,6 +78,11 @@ impl StageRing {
         body: Vec<u8>,
         now_ms: u64,
     ) -> Result<()> {
+        // The staged pull feeds the keyboard, which inserts text and cannot insert an
+        // image (IOS-PLATFORM-NOTES §5). Images reach the phone by push (§8.4) instead.
+        if content_type.is_image() {
+            return Err(Error::InvalidClip("images are not staged"));
+        }
         if body.len() > MAX_TEXT_CLIP {
             return Err(Error::FrameTooLarge(body.len() as u32));
         }
@@ -286,5 +291,13 @@ mod tests {
     #[test]
     fn preview_of_short_body_is_unchanged() {
         assert_eq!(preview_of(b"https://example.com"), "https://example.com");
+    }
+
+    #[test]
+    fn images_are_not_staged() {
+        let mut r = StageRing::default();
+        let png = b"\x89PNG\r\n\x1a\n....".to_vec();
+        assert!(r.push(ContentType::Png, png, T0).is_err());
+        assert!(r.list().is_empty());
     }
 }

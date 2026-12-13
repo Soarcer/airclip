@@ -319,6 +319,11 @@ uint64_t uniffi_airclip_core_fn_constructor_corehandle_new(uint64_t keystore, ui
 void uniffi_airclip_core_fn_method_corehandle_add_peer_hint(uint64_t ptr, RustBuffer host, uint16_t port, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_BEAM_IMAGE_AWAIT
+#define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_BEAM_IMAGE_AWAIT
+RustBuffer uniffi_airclip_core_fn_method_corehandle_beam_image_await(uint64_t ptr, RustBuffer data, RustBuffer content_type, uint32_t timeout_ms, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_BEAM_TEXT_AWAIT
 #define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_BEAM_TEXT_AWAIT
 RustBuffer uniffi_airclip_core_fn_method_corehandle_beam_text_await(uint64_t ptr, RustBuffer text, uint32_t timeout_ms, RustCallStatus *_Nonnull out_status
@@ -369,9 +374,19 @@ int8_t uniffi_airclip_core_fn_method_corehandle_is_paired(uint64_t ptr, RustCall
 RustBuffer uniffi_airclip_core_fn_method_corehandle_peers(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_RECEIVE_NEXT_AWAIT
+#define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_RECEIVE_NEXT_AWAIT
+RustBuffer uniffi_airclip_core_fn_method_corehandle_receive_next_await(uint64_t ptr, uint32_t wait_ms, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_START_PAIRING
 #define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_START_PAIRING
 void uniffi_airclip_core_fn_method_corehandle_start_pairing(uint64_t ptr, RustBuffer qr_url, RustBuffer display_name, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_STOP_RECEIVING
+#define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_STOP_RECEIVING
+void uniffi_airclip_core_fn_method_corehandle_stop_receiving(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_INIT_CALLBACK_VTABLE_COREEVENTLISTENER
@@ -650,6 +665,12 @@ uint16_t uniffi_airclip_core_checksum_method_corehandle_add_peer_hint(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_BEAM_IMAGE_AWAIT
+#define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_BEAM_IMAGE_AWAIT
+uint16_t uniffi_airclip_core_checksum_method_corehandle_beam_image_await(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_BEAM_TEXT_AWAIT
 #define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_BEAM_TEXT_AWAIT
 uint16_t uniffi_airclip_core_checksum_method_corehandle_beam_text_await(void
@@ -710,9 +731,21 @@ uint16_t uniffi_airclip_core_checksum_method_corehandle_peers(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_RECEIVE_NEXT_AWAIT
+#define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_RECEIVE_NEXT_AWAIT
+uint16_t uniffi_airclip_core_checksum_method_corehandle_receive_next_await(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_START_PAIRING
 #define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_START_PAIRING
 uint16_t uniffi_airclip_core_checksum_method_corehandle_start_pairing(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_STOP_RECEIVING
+#define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_STOP_RECEIVING
+uint16_t uniffi_airclip_core_checksum_method_corehandle_stop_receiving(void
     
 );
 #endif

@@ -23,9 +23,12 @@ pub enum FrameType {
     StageList = 0x23,
     StageGet = 0x24,
     StageItem = 0x25,
+    Hold = 0x26,
     Ping = 0x30,
     Pong = 0x31,
     Error = 0x3F,
+    ClipBegin = 0x40,
+    ClipChunk = 0x41,
 }
 
 impl FrameType {
@@ -35,7 +38,7 @@ impl FrameType {
     }
 
     /// All types, for exhaustive tests. Update when the protocol gains a frame.
-    pub const ALL: [FrameType; 14] = [
+    pub const ALL: [FrameType; 17] = [
         FrameType::Hello,
         FrameType::HelloAck,
         FrameType::PairReq,
@@ -47,9 +50,12 @@ impl FrameType {
         FrameType::StageList,
         FrameType::StageGet,
         FrameType::StageItem,
+        FrameType::Hold,
         FrameType::Ping,
         FrameType::Pong,
         FrameType::Error,
+        FrameType::ClipBegin,
+        FrameType::ClipChunk,
     ];
 }
 
@@ -69,12 +75,14 @@ impl TryFrom<u8> for FrameType {
             0x23 => StageList,
             0x24 => StageGet,
             0x25 => StageItem,
+            0x26 => Hold,
             0x30 => Ping,
             0x31 => Pong,
             0x3F => Error,
-            // 0x40..=0x4F are reserved for Phase 3 chunked transfer. Phase 1 has no
-            // handler, and PROTOCOL §5 says unhandled types close the connection —
-            // so they are rejected here rather than silently skipped.
+            0x40 => ClipBegin,
+            0x41 => ClipChunk,
+            // 0x42..=0x4F stay reserved (files, Phase 3). PROTOCOL §5 says unhandled
+            // types close the connection, so they are rejected rather than skipped.
             other => return Err(crate::error::Error::UnknownFrameType(other)),
         })
     }
@@ -240,8 +248,8 @@ mod tests {
     }
 
     #[test]
-    fn reserved_chunk_range_rejected_in_phase1() {
-        for b in 0x40u8..=0x4F {
+    fn reserved_chunk_range_rejected() {
+        for b in 0x42u8..=0x4F {
             assert!(matches!(
                 FrameType::try_from(b),
                 Err(Error::UnknownFrameType(_))

@@ -8,7 +8,7 @@ use crate::crypto::{self, AeadChannel, EphemeralKeypair, IdentityKeypair, Public
 use crate::error::{Error, Result, WireErrorCode};
 use crate::frame::{Frame, FrameType};
 use crate::stage::{StageMeta, StagedClip};
-use crate::{ContentType, DeviceId, Role, MAX_TEXT_CLIP, PROTOCOL_VERSION};
+use crate::{ContentType, DeviceId, Role, CLIP_CHUNK_LEN, MAX_TEXT_CLIP, PROTOCOL_VERSION};
 
 /// HELLO timestamp acceptance window, PROTOCOL §6.1 (±120 s).
 pub const HELLO_TS_WINDOW_MS: u64 = 120_000;
@@ -33,6 +33,11 @@ mod key {
     pub const BODY: u64 = 3;
     pub const CREATED_AT: u64 = 4;
     pub const SOURCE_NAME: u64 = 5;
+    // CLIP_BEGIN (1, 2, 4, 5 as CLIP_PUSH) and CLIP_CHUNK
+    pub const TOTAL_LEN: u64 = 3;
+    pub const CHUNK_CLIP_ID: u64 = 1;
+    pub const CHUNK_OFFSET: u64 = 2;
+    pub const CHUNK_DATA: u64 = 3;
     // CLIP_ACK
     pub const ACK_CLIP_ID: u64 = 1;
     pub const ACK_STATUS: u64 = 2;
@@ -78,6 +83,9 @@ pub enum SessionEvent {
     StageListRequested,
     /// PC role: the phone asked for one body. Reply via [`Session::send_stage_item`].
     StageItemRequested { stage_id: [u8; 8] },
+    /// PC role: the phone sent HOLD (PROTOCOL §8.4). This connection now accepts
+    /// PC-initiated pushes; nothing else from the phone is expected on it but PING.
+    HoldRequested,
     /// Phone role: the staged list arrived.
     StageList(Vec<StageMeta>),
     /// Phone role: a staged body arrived.
@@ -124,6 +132,33 @@ pub struct Session {
     last_activity_ms: u64,
     /// Set by the PC agent's Pause menu item (T-12): reject inbound clips with ERROR 5.
     paused: bool,
+    /// HOLD was sent (phone) or received (PC): the only state in which the PC may push.
+    held: bool,
+    /// A chunked clip being received (PROTOCOL §8.3). One at a time per connection.
+    incoming: Option<IncomingClip>,
+}
+
+struct IncomingClip {
+    clip_id: [u8; 8],
+    content_type: ContentType,
+    total: usize,
+    body: Vec<u8>,
+    created_at_ms: u64,
+    source_name: String,
+}
+
+/// Sender-side progress of a chunked clip; see [`Session::begin_clip`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingClip {
+    pub clip_id: [u8; 8],
+    total: usize,
+    sent: usize,
+}
+
+impl OutgoingClip {
+    pub fn is_complete(&self) -> bool {
+        self.sent == self.total
+    }
 }
 
 impl Session {
@@ -169,6 +204,8 @@ impl Session {
             channel: None,
             last_activity_ms: now_ms,
             paused: false,
+            held: false,
+            incoming: None,
         };
         Ok((me, Frame::new(FrameType::Hello, payload)))
     }
@@ -186,6 +223,8 @@ impl Session {
             channel: None,
             last_activity_ms: now_ms,
             paused: false,
+            held: false,
+            incoming: None,
         }
     }
 
@@ -410,6 +449,9 @@ impl Session {
             FrameType::StageList => self.on_stage_list(&plain),
             FrameType::StageGet => self.on_stage_get(&plain),
             FrameType::StageItem => self.on_stage_item(&plain),
+            FrameType::Hold => self.on_hold(),
+            FrameType::ClipBegin => self.on_clip_begin(&plain),
+            FrameType::ClipChunk => self.on_clip_chunk(&plain),
             FrameType::Ping => match self.seal_frame(FrameType::Pong, &[]) {
                 Ok(f) => vec![SessionAction::Send(f)],
                 Err(_) => self.fail("failed to seal PONG"),
@@ -434,19 +476,45 @@ impl Session {
         let created_at_ms = r.u64(key::CREATED_AT).unwrap_or(0);
         let source_name = r.text(key::SOURCE_NAME).unwrap_or("").to_owned();
 
-        if self.paused {
-            return self.wire_error(WireErrorCode::RateLimited, "beaming paused");
+        if let Some(refused) = self.refuse_inbound_clip() {
+            return refused;
         }
         if body.len() > MAX_TEXT_CLIP {
             return self.wire_error(WireErrorCode::FrameTooLarge, "clip exceeds MAX_TEXT_CLIP");
         }
-        let Ok(content_type) = u8::try_from(ct)
-            .map_err(|_| ())
-            .and_then(|v| ContentType::try_from(v).map_err(|_| ()))
-        else {
+        let Some(content_type) = parse_content_type(ct) else {
             return self.fail("unknown content type");
         };
+        if content_type.is_image() {
+            return self.fail("images must use CLIP_BEGIN");
+        }
+        self.deliver_clip(clip_id, content_type, body, source_name, created_at_ms)
+    }
 
+    /// Checks shared by CLIP_PUSH and CLIP_BEGIN. `None` means accept.
+    fn refuse_inbound_clip(&mut self) -> Option<Vec<SessionAction>> {
+        if self.paused {
+            return Some(self.wire_error(WireErrorCode::RateLimited, "beaming paused"));
+        }
+        // PROTOCOL §8.4: the PC pushes only on a connection the phone opened with HOLD.
+        // Anywhere else the phone is mid-request and is not listening for clips.
+        if self.role == Role::Phone && !self.held {
+            return Some(self.fail("clip pushed on a connection that was not held"));
+        }
+        None
+    }
+
+    fn deliver_clip(
+        &mut self,
+        clip_id: [u8; 8],
+        content_type: ContentType,
+        body: Vec<u8>,
+        source_name: String,
+        created_at_ms: u64,
+    ) -> Vec<SessionAction> {
+        if !content_type.matches_body(&body) {
+            return self.fail("clip body does not match its content type");
+        }
         let ack = MapBuilder::new()
             .bytes(key::ACK_CLIP_ID, &clip_id)
             .u64(key::ACK_STATUS, 0)
@@ -469,6 +537,104 @@ impl Session {
             }),
             SessionAction::Send(ack_frame),
         ]
+    }
+
+    fn on_clip_begin(&mut self, plain: &[u8]) -> Vec<SessionAction> {
+        let Ok(r) = MapReader::from_slice(plain) else {
+            return self.fail("malformed CLIP_BEGIN");
+        };
+        let (Ok(clip_id), Ok(ct), Ok(total)) = (
+            r.byte_array::<8>(key::CLIP_ID),
+            r.u64(key::CONTENT_TYPE),
+            r.u64(key::TOTAL_LEN),
+        ) else {
+            return self.fail("malformed CLIP_BEGIN fields");
+        };
+        let created_at_ms = r.u64(key::CREATED_AT).unwrap_or(0);
+        let source_name = r.text(key::SOURCE_NAME).unwrap_or("").to_owned();
+
+        if let Some(refused) = self.refuse_inbound_clip() {
+            return refused;
+        }
+        if self.incoming.is_some() {
+            return self.fail("CLIP_BEGIN while another clip is in flight");
+        }
+        let Some(content_type) = parse_content_type(ct) else {
+            return self.fail("unknown content type");
+        };
+        if !content_type.is_image() {
+            return self.fail("text clips must use CLIP_PUSH");
+        }
+        let Ok(total) = usize::try_from(total) else {
+            return self.wire_error(WireErrorCode::FrameTooLarge, "clip exceeds MAX_IMAGE_CLIP");
+        };
+        if total == 0 {
+            return self.fail("empty chunked clip");
+        }
+        if total > content_type.max_len() {
+            return self.wire_error(WireErrorCode::FrameTooLarge, "clip exceeds MAX_IMAGE_CLIP");
+        }
+        self.incoming = Some(IncomingClip {
+            clip_id,
+            content_type,
+            total,
+            // The peer is authenticated and total is capped, so reserving up front is
+            // safe and avoids repeated reallocation of a multi-megabyte buffer.
+            body: Vec::with_capacity(total),
+            created_at_ms,
+            source_name,
+        });
+        Vec::new()
+    }
+
+    fn on_clip_chunk(&mut self, plain: &[u8]) -> Vec<SessionAction> {
+        let Ok(r) = MapReader::from_slice(plain) else {
+            return self.fail("malformed CLIP_CHUNK");
+        };
+        let (Ok(clip_id), Ok(offset), Ok(data)) = (
+            r.byte_array::<8>(key::CHUNK_CLIP_ID),
+            r.u64(key::CHUNK_OFFSET),
+            r.bytes(key::CHUNK_DATA),
+        ) else {
+            return self.fail("malformed CLIP_CHUNK fields");
+        };
+        let Some(inc) = self.incoming.as_mut() else {
+            return self.fail("CLIP_CHUNK without CLIP_BEGIN");
+        };
+        // Offsets must be exactly contiguous. AEAD counters already stop reordering and
+        // replay; this also catches a frame dropped from the stream.
+        if inc.clip_id != clip_id
+            || offset != inc.body.len() as u64
+            || data.is_empty()
+            || data.len() > CLIP_CHUNK_LEN
+            || inc.body.len() + data.len() > inc.total
+        {
+            self.incoming = None;
+            return self.fail("CLIP_CHUNK out of sequence");
+        }
+        inc.body.extend_from_slice(data);
+        if inc.body.len() < inc.total {
+            return Vec::new();
+        }
+        let done = self.incoming.take().expect("checked above");
+        self.deliver_clip(
+            done.clip_id,
+            done.content_type,
+            done.body,
+            done.source_name,
+            done.created_at_ms,
+        )
+    }
+
+    fn on_hold(&mut self) -> Vec<SessionAction> {
+        if self.role != Role::Pc {
+            return self.fail("HOLD sent to the phone");
+        }
+        if self.held {
+            return self.fail("duplicate HOLD");
+        }
+        self.held = true;
+        vec![SessionAction::Emit(SessionEvent::HoldRequested)]
     }
 
     fn on_clip_ack(&mut self, plain: &[u8]) -> Vec<SessionAction> {
@@ -594,11 +760,7 @@ impl Session {
         source_name: &str,
         now_ms: u64,
     ) -> Result<(Frame, [u8; 8])> {
-        if body.len() > MAX_TEXT_CLIP {
-            return Err(Error::FrameTooLarge(body.len() as u32));
-        }
-        let mut clip_id = [0u8; 8];
-        getrandom::fill(&mut clip_id).map_err(|_| Error::Crypto)?;
+        let clip_id = random_clip_id()?;
         let frame = self.push_clip_with_id(clip_id, content_type, body, source_name, now_ms)?;
         Ok((frame, clip_id))
     }
@@ -612,6 +774,13 @@ impl Session {
         source_name: &str,
         now_ms: u64,
     ) -> Result<Frame> {
+        if content_type.is_image() {
+            return Err(Error::InvalidClip("images must use begin_clip"));
+        }
+        if body.len() > MAX_TEXT_CLIP {
+            return Err(Error::FrameTooLarge(body.len() as u32));
+        }
+        self.check_may_push()?;
         let payload = MapBuilder::new()
             .bytes(key::CLIP_ID, &clip_id)
             .u64(key::CONTENT_TYPE, content_type as u64)
@@ -620,6 +789,107 @@ impl Session {
             .text(key::SOURCE_NAME, source_name)
             .to_vec()?;
         self.seal_frame(FrameType::ClipPush, &payload)
+    }
+
+    /// PROTOCOL §8.4: the PC may only push on a connection the phone opened with HOLD.
+    fn check_may_push(&self) -> Result<()> {
+        if self.role == Role::Pc && !self.held {
+            return Err(Error::InvalidClip(
+                "PC push on a connection that is not held",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Start a chunked image clip (PROTOCOL §8.3). Follow with [`Self::next_chunk`]
+    /// until it returns `None`; the receiver answers with CLIP_ACK once all bytes land.
+    ///
+    /// The body is passed to each `next_chunk` call rather than held here so a sender
+    /// in a memory-capped iOS extension never needs a second copy of it.
+    pub fn begin_clip(
+        &mut self,
+        content_type: ContentType,
+        body: &[u8],
+        source_name: &str,
+        now_ms: u64,
+    ) -> Result<(Frame, OutgoingClip)> {
+        self.begin_clip_with_id(random_clip_id()?, content_type, body, source_name, now_ms)
+    }
+
+    /// Deterministic variant for tests.
+    pub fn begin_clip_with_id(
+        &mut self,
+        clip_id: [u8; 8],
+        content_type: ContentType,
+        body: &[u8],
+        source_name: &str,
+        now_ms: u64,
+    ) -> Result<(Frame, OutgoingClip)> {
+        if !content_type.is_image() {
+            return Err(Error::InvalidClip("text clips must use push_clip"));
+        }
+        if body.is_empty() {
+            return Err(Error::InvalidClip("empty image"));
+        }
+        if body.len() > content_type.max_len() {
+            return Err(Error::FrameTooLarge(body.len() as u32));
+        }
+        if !content_type.matches_body(body) {
+            return Err(Error::InvalidClip(
+                "image bytes do not match the content type",
+            ));
+        }
+        self.check_may_push()?;
+        let payload = MapBuilder::new()
+            .bytes(key::CLIP_ID, &clip_id)
+            .u64(key::CONTENT_TYPE, content_type as u64)
+            .u64(key::TOTAL_LEN, body.len() as u64)
+            .u64(key::CREATED_AT, now_ms)
+            .text(key::SOURCE_NAME, source_name)
+            .to_vec()?;
+        let frame = self.seal_frame(FrameType::ClipBegin, &payload)?;
+        Ok((
+            frame,
+            OutgoingClip {
+                clip_id,
+                total: body.len(),
+                sent: 0,
+            },
+        ))
+    }
+
+    /// The next CLIP_CHUNK of `out`, or `None` once every byte has been sent.
+    pub fn next_chunk(&mut self, out: &mut OutgoingClip, body: &[u8]) -> Result<Option<Frame>> {
+        if body.len() != out.total {
+            return Err(Error::InvalidClip("body changed during a chunked send"));
+        }
+        if out.is_complete() {
+            return Ok(None);
+        }
+        let end = (out.sent + CLIP_CHUNK_LEN).min(out.total);
+        let payload = MapBuilder::new()
+            .bytes(key::CHUNK_CLIP_ID, &out.clip_id)
+            .u64(key::CHUNK_OFFSET, out.sent as u64)
+            .bytes(key::CHUNK_DATA, &body[out.sent..end])
+            .to_vec()?;
+        let frame = self.seal_frame(FrameType::ClipChunk, &payload)?;
+        out.sent = end;
+        Ok(Some(frame))
+    }
+
+    /// Phone role: turn this connection into the PC's push channel (PROTOCOL §8.4).
+    pub fn request_hold(&mut self) -> Result<Frame> {
+        if self.role != Role::Phone {
+            return Err(Error::InvalidClip("only the phone sends HOLD"));
+        }
+        let payload = MapBuilder::new().to_vec()?;
+        let frame = self.seal_frame(FrameType::Hold, &payload)?;
+        self.held = true;
+        Ok(frame)
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held
     }
 
     pub fn request_stage_list(&mut self) -> Result<Frame> {
@@ -669,6 +939,18 @@ impl Session {
 
 /// Canonical bytes the HELLO MAC covers.
 ///
+fn random_clip_id() -> Result<[u8; 8]> {
+    let mut id = [0u8; 8];
+    getrandom::fill(&mut id).map_err(|_| Error::Crypto)?;
+    Ok(id)
+}
+
+fn parse_content_type(raw: u64) -> Option<ContentType> {
+    u8::try_from(raw)
+        .ok()
+        .and_then(|v| ContentType::try_from(v).ok())
+}
+
 /// HELLO_ACK MAC input: `eph_pk_r ‖ eph_pk_i` (PROTOCOL §6.1).
 fn ack_basis(eph_pk_r: &PublicKeyBytes, eph_pk_i: &PublicKeyBytes) -> [u8; 64] {
     let mut out = [0u8; 64];
@@ -1207,5 +1489,301 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, hello_mac_basis(&id, &[0x11; 32], 1235).unwrap());
         assert_ne!(a, hello_mac_basis(&id, &[0x12; 32], 1234).unwrap());
+    }
+
+    // --- PC-initiated push (§8.4) and chunked images (§8.3) ---
+
+    /// A PNG-signed body of `len` bytes; content beyond the signature is irrelevant to
+    /// the protocol, which only checks the magic.
+    fn fake_png(len: usize) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.extend((0..len - 8).map(|i| (i % 251) as u8));
+        v
+    }
+
+    fn held_pair() -> (Session, Session) {
+        let (mut phone, mut pc) = handshake();
+        let hold = phone.request_hold().unwrap();
+        assert!(matches!(
+            pc.on_frame(&hold, NOW).as_slice(),
+            [SessionAction::Emit(SessionEvent::HoldRequested)]
+        ));
+        assert!(phone.is_held() && pc.is_held());
+        (phone, pc)
+    }
+
+    /// Feed `frames` to `rx` and return the final actions (all earlier ones must be empty).
+    fn deliver(rx: &mut Session, frames: &[Frame]) -> Vec<SessionAction> {
+        let (last, rest) = frames.split_last().unwrap();
+        for f in rest {
+            let acts = rx.on_frame(f, NOW);
+            assert!(acts.is_empty(), "mid-transfer frame produced {acts:?}");
+        }
+        rx.on_frame(last, NOW)
+    }
+
+    fn chunked(tx: &mut Session, ct: ContentType, body: &[u8]) -> (Vec<Frame>, [u8; 8]) {
+        let (begin, mut out) = tx.begin_clip(ct, body, "src", NOW).unwrap();
+        let mut frames = vec![begin];
+        while let Some(f) = tx.next_chunk(&mut out, body).unwrap() {
+            frames.push(f);
+        }
+        assert!(out.is_complete());
+        (frames, out.clip_id)
+    }
+
+    #[test]
+    fn pc_pushes_text_on_a_held_connection() {
+        let (mut phone, mut pc) = held_pair();
+        let (push, clip_id) = pc
+            .push_clip(ContentType::Url, b"https://example.com", "PC", NOW)
+            .unwrap();
+        let ack = match phone.on_frame(&push, NOW).as_slice() {
+            [SessionAction::Emit(SessionEvent::ClipArrived {
+                content_type: ContentType::Url,
+                body,
+                ..
+            }), SessionAction::Send(ack)] => {
+                assert_eq!(body, b"https://example.com");
+                ack.clone()
+            }
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(matches!(
+            pc.on_frame(&ack, NOW).as_slice(),
+            [SessionAction::Emit(SessionEvent::ClipAcked { clip_id: id, status: 0 })] if *id == clip_id
+        ));
+    }
+
+    #[test]
+    fn pc_cannot_push_without_hold() {
+        let (mut phone, mut pc) = handshake();
+        assert!(pc.push_clip(ContentType::Text, b"x", "PC", NOW).is_err());
+        assert!(pc
+            .begin_clip(ContentType::Png, &fake_png(64), "PC", NOW)
+            .is_err());
+
+        // A PC that pushes anyway (buggy or hostile) is cut off by the phone: on an
+        // unheld connection the phone is mid-request and must not take a clip.
+        pc.held = true;
+        let (push, _) = pc.push_clip(ContentType::Text, b"x", "PC", NOW).unwrap();
+        assert!(matches!(
+            phone.on_frame(&push, NOW).as_slice(),
+            [SessionAction::Close(
+                "clip pushed on a connection that was not held"
+            )]
+        ));
+    }
+
+    #[test]
+    fn hold_is_phone_to_pc_only_and_once() {
+        let (mut phone, mut pc) = handshake();
+        assert!(pc.request_hold().is_err());
+
+        let hold = phone.request_hold().unwrap();
+        pc.on_frame(&hold, NOW);
+        let again = phone.seal_frame(FrameType::Hold, &[0xA0]).unwrap();
+        assert!(matches!(
+            pc.on_frame(&again, NOW).as_slice(),
+            [SessionAction::Close("duplicate HOLD")]
+        ));
+
+        let (mut phone, mut pc) = handshake();
+        pc.held = true; // let the PC seal one, as a confused peer might
+        let bogus = pc.seal_frame(FrameType::Hold, &[0xA0]).unwrap();
+        assert!(matches!(
+            phone.on_frame(&bogus, NOW).as_slice(),
+            [SessionAction::Close("HOLD sent to the phone")]
+        ));
+    }
+
+    #[test]
+    fn image_round_trips_in_chunks_phone_to_pc() {
+        let (mut phone, mut pc) = handshake();
+        // Not a multiple of the chunk size, so the last chunk is short.
+        let body = fake_png(2 * CLIP_CHUNK_LEN + 12_345);
+        let (frames, clip_id) = chunked(&mut phone, ContentType::Png, &body);
+        assert_eq!(frames.len(), 1 + 3, "BEGIN + three chunks");
+
+        let ack = match deliver(&mut pc, &frames).as_slice() {
+            [SessionAction::Emit(SessionEvent::ClipArrived {
+                content_type: ContentType::Png,
+                body: got,
+                clip_id: id,
+                ..
+            }), SessionAction::Send(ack)] => {
+                assert_eq!(got, &body);
+                assert_eq!(*id, clip_id);
+                ack.clone()
+            }
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(matches!(
+            phone.on_frame(&ack, NOW).as_slice(),
+            [SessionAction::Emit(SessionEvent::ClipAcked {
+                status: 0,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn image_round_trips_in_chunks_pc_to_phone() {
+        let (mut phone, mut pc) = held_pair();
+        let mut body = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        body.resize(CLIP_CHUNK_LEN + 1, 7);
+        let (frames, _) = chunked(&mut pc, ContentType::Jpeg, &body);
+        assert!(matches!(
+            deliver(&mut phone, &frames).as_slice(),
+            [SessionAction::Emit(SessionEvent::ClipArrived { content_type: ContentType::Jpeg, body: got, .. }),
+             SessionAction::Send(_)] if *got == body
+        ));
+    }
+
+    #[test]
+    fn a_dropped_chunk_closes_the_connection() {
+        let (mut phone, mut pc) = handshake();
+        let body = fake_png(3 * CLIP_CHUNK_LEN);
+        let (frames, _) = chunked(&mut phone, ContentType::Png, &body);
+        // AEAD counters only require *increasing* nonces, so a frame silently removed
+        // from the stream would still decrypt; the offset check is what catches it.
+        assert!(pc.on_frame(&frames[0], NOW).is_empty());
+        assert!(pc.on_frame(&frames[1], NOW).is_empty());
+        assert!(matches!(
+            pc.on_frame(&frames[3], NOW).as_slice(),
+            [SessionAction::Close("CLIP_CHUNK out of sequence")]
+        ));
+        assert!(pc.is_closed());
+    }
+
+    #[test]
+    fn chunk_without_begin_or_second_begin_is_refused() {
+        let (mut phone, mut pc) = handshake();
+        let body = fake_png(1000);
+        let (frames, _) = chunked(&mut phone, ContentType::Png, &body);
+        assert!(matches!(
+            pc.on_frame(&frames[1], NOW).as_slice(),
+            [SessionAction::Close(_)]
+        ));
+
+        let (mut phone, mut pc) = handshake();
+        let (a, _) = chunked(&mut phone, ContentType::Png, &body);
+        let (b, _) = chunked(&mut phone, ContentType::Png, &body);
+        assert!(pc.on_frame(&a[0], NOW).is_empty());
+        assert!(matches!(
+            pc.on_frame(&b[0], NOW).as_slice(),
+            [SessionAction::Close(
+                "CLIP_BEGIN while another clip is in flight"
+            )]
+        ));
+    }
+
+    #[test]
+    fn image_types_and_limits_are_enforced_on_both_ends() {
+        let (mut phone, mut pc) = handshake();
+        let png = fake_png(100);
+        // Sender side.
+        assert!(
+            phone.push_clip(ContentType::Png, &png, "s", NOW).is_err(),
+            "images must chunk"
+        );
+        assert!(
+            phone
+                .begin_clip(ContentType::Text, b"hi", "s", NOW)
+                .is_err(),
+            "text must not"
+        );
+        assert!(
+            phone.begin_clip(ContentType::Jpeg, &png, "s", NOW).is_err(),
+            "magic mismatch"
+        );
+        assert!(phone
+            .begin_clip(
+                ContentType::Png,
+                &fake_png(crate::MAX_IMAGE_CLIP + 1),
+                "s",
+                NOW
+            )
+            .is_err());
+
+        // Receiver side: a sender that skips its own checks.
+        let begin = |s: &mut Session, ct: u64, total: u64| {
+            let p = MapBuilder::new()
+                .bytes(key::CLIP_ID, &[1; 8])
+                .u64(key::CONTENT_TYPE, ct)
+                .u64(key::TOTAL_LEN, total)
+                .to_vec()
+                .unwrap();
+            s.seal_frame(FrameType::ClipBegin, &p).unwrap()
+        };
+        let too_big = begin(
+            &mut phone,
+            ContentType::Png as u64,
+            crate::MAX_IMAGE_CLIP as u64 + 1,
+        );
+        let acts = pc.on_frame(&too_big, NOW);
+        assert!(
+            matches!(acts.as_slice(), [SessionAction::Send(f), SessionAction::Close(_)] if f.ty == FrameType::Error)
+        );
+
+        let (mut phone, mut pc) = handshake();
+        let text_begin = begin(&mut phone, ContentType::Text as u64, 10);
+        assert!(matches!(
+            pc.on_frame(&text_begin, NOW).as_slice(),
+            [SessionAction::Close("text clips must use CLIP_PUSH")]
+        ));
+
+        // An image smuggled into CLIP_PUSH.
+        let (mut phone, mut pc) = handshake();
+        let p = MapBuilder::new()
+            .bytes(key::CLIP_ID, &[2; 8])
+            .u64(key::CONTENT_TYPE, ContentType::Png as u64)
+            .bytes(key::BODY, &png)
+            .to_vec()
+            .unwrap();
+        let smuggled = phone.seal_frame(FrameType::ClipPush, &p).unwrap();
+        assert!(matches!(
+            pc.on_frame(&smuggled, NOW).as_slice(),
+            [SessionAction::Close("images must use CLIP_BEGIN")]
+        ));
+    }
+
+    #[test]
+    fn body_that_lies_about_its_type_is_refused_on_arrival() {
+        let (mut phone, mut pc) = handshake();
+        let not_png = vec![0u8; 64];
+        let begin = MapBuilder::new()
+            .bytes(key::CLIP_ID, &[3; 8])
+            .u64(key::CONTENT_TYPE, ContentType::Png as u64)
+            .u64(key::TOTAL_LEN, 64)
+            .to_vec()
+            .unwrap();
+        let chunk = MapBuilder::new()
+            .bytes(key::CHUNK_CLIP_ID, &[3; 8])
+            .u64(key::CHUNK_OFFSET, 0)
+            .bytes(key::CHUNK_DATA, &not_png)
+            .to_vec()
+            .unwrap();
+        let frames = [
+            phone.seal_frame(FrameType::ClipBegin, &begin).unwrap(),
+            phone.seal_frame(FrameType::ClipChunk, &chunk).unwrap(),
+        ];
+        assert!(matches!(
+            deliver(&mut pc, &frames).as_slice(),
+            [SessionAction::Close(
+                "clip body does not match its content type"
+            )]
+        ));
+    }
+
+    #[test]
+    fn paused_pc_refuses_images_too() {
+        let (mut phone, mut pc) = handshake();
+        pc.set_paused(true);
+        let (frames, _) = chunked(&mut phone, ContentType::Png, &fake_png(100));
+        let acts = pc.on_frame(&frames[0], NOW);
+        assert!(
+            matches!(acts.as_slice(), [SessionAction::Send(f), SessionAction::Close("beaming paused")] if f.ty == FrameType::Error)
+        );
     }
 }

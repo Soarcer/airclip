@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::client::{self, ClientError, Connection, PendingPairing};
+use crate::client::{self, ClientError, Connection, HeldConnection, PendingPairing};
 use crate::crypto::IdentityKeypair;
 use crate::pairing::{PairingRecord, QrPayload};
 use crate::session::PeerKey;
@@ -22,6 +22,8 @@ use crate::ContentType;
 pub enum FfiContentType {
     Text,
     Url,
+    Png,
+    Jpeg,
 }
 
 impl From<ContentType> for FfiContentType {
@@ -29,6 +31,8 @@ impl From<ContentType> for FfiContentType {
         match c {
             ContentType::Text => Self::Text,
             ContentType::Url => Self::Url,
+            ContentType::Png => Self::Png,
+            ContentType::Jpeg => Self::Jpeg,
         }
     }
 }
@@ -38,6 +42,8 @@ impl From<FfiContentType> for ContentType {
         match c {
             FfiContentType::Text => Self::Text,
             FfiContentType::Url => Self::Url,
+            FfiContentType::Png => Self::Png,
+            FfiContentType::Jpeg => Self::Jpeg,
         }
     }
 }
@@ -105,6 +111,31 @@ pub enum BeamResult {
     Failed { reason: String },
 }
 
+/// One step of the foreground app's receive loop (PROTOCOL §8.4).
+///
+/// Swift calls [`CoreHandle::receive_next_await`] repeatedly while the app is active and
+/// reacts to each result; nothing here is an error the user must dismiss.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ReceiveResult {
+    /// A push channel to the PC was just opened. Show "ready to receive".
+    Ready,
+    /// The PC sent this. Text and URLs are UTF-8; images are PNG or JPEG bytes.
+    Clip {
+        content_type: FfiContentType,
+        data: Vec<u8>,
+        source_name: String,
+    },
+    /// Nothing arrived within the wait; the channel is still open. Call again.
+    Idle,
+    NotPaired,
+    /// No address for the PC answered. Retry after a pause.
+    Unreachable,
+    /// The channel broke (PC quit, Wi-Fi changed). The next call dials again.
+    Failed {
+        reason: String,
+    },
+}
+
 /// Events pushed to the app. Kept small — anything a command can return synchronously
 /// is returned, not emitted.
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -151,6 +182,11 @@ struct CoreState {
     hints: Vec<std::net::SocketAddr>,
     /// Live pairing exchange, waiting on the user's emoji comparison.
     pending: Option<PendingPairing>,
+    /// The foreground app's push channel, between `receive_next_await` calls.
+    held: Option<HeldConnection>,
+    /// Bumped by `stop_receiving`, so a receive call that was mid-wait when the app
+    /// backgrounded drops its connection instead of parking it here again.
+    receive_epoch: u64,
     /// Addresses carried by the QR we are pairing against.
     ///
     /// Promoted to `hints` on success so the first beam works immediately. Without this
@@ -212,6 +248,8 @@ impl CoreHandle {
                 peers,
                 hints: Vec::new(),
                 pending: None,
+                held: None,
+                receive_epoch: 0,
                 pending_hosts: Vec::new(),
             }),
             keystore,
@@ -355,37 +393,100 @@ impl CoreHandle {
     ///
     /// This is the hero path (SPEC R3): Action Button → intent → here → PC clipboard.
     pub fn beam_text_await(&self, text: String, timeout_ms: u32) -> BeamResult {
-        let (identity, peer, addrs) = match self.connection_params() {
-            Ok(v) => v,
-            Err(_) => return BeamResult::NotPaired,
-        };
-        let timeout = Duration::from_millis(timeout_ms.max(250) as u64);
         // Classify here rather than in the app: the wire type drives how the PC pastes
         // it (PROTOCOL §8.1), so the decision belongs next to the protocol.
         let content_type = ContentType::classify(&text);
+        self.beam(content_type, text.as_bytes(), timeout_ms)
+    }
 
-        let mut reached = None;
-        let result = self.runtime.block_on(async {
-            let mut conn = Connection::open(identity, peer, &addrs, timeout).await?;
-            reached = Some(conn.peer_addr());
-            conn.beam(content_type, text.as_bytes(), "iPhone").await
-        });
-        self.note_reachable(reached);
+    /// Beam PNG or JPEG bytes (PROTOCOL §8.3). The app converts HEIC and downsizes
+    /// anything over the limit before calling; the core only checks and sends.
+    ///
+    /// `timeout_ms` bounds each stall, not the whole transfer: a 10 MB photo on slow
+    /// Wi-Fi may take several seconds and still be healthy.
+    pub fn beam_image_await(
+        &self,
+        data: Vec<u8>,
+        content_type: FfiContentType,
+        timeout_ms: u32,
+    ) -> BeamResult {
+        let content_type = ContentType::from(content_type);
+        if !content_type.is_image() {
+            return BeamResult::Failed {
+                reason: "not an image type".into(),
+            };
+        }
+        if !content_type.matches_body(&data) {
+            return BeamResult::Failed {
+                reason: "image data does not match its type".into(),
+            };
+        }
+        self.beam(content_type, &data, timeout_ms)
+    }
 
-        match result {
-            Ok(clip_id) => BeamResult::Sent {
-                clip_id: hex::encode(clip_id),
-            },
-            Err(ClientError::Unreachable) => {
-                self.listener.on_event(CoreEvent::PeerUnreachable);
-                BeamResult::Unreachable
+    /// One step of the foreground receive loop (PROTOCOL §8.4). Opens the push channel
+    /// if there is none (returning `Ready`), otherwise waits up to `wait_ms` for a clip.
+    ///
+    /// Call from one background thread at a time, and only while the app is active;
+    /// call [`Self::stop_receiving`] when it is not.
+    pub fn receive_next_await(&self, wait_ms: u32) -> ReceiveResult {
+        let (held, epoch) = {
+            let mut st = self.state.lock().unwrap();
+            (st.held.take(), st.receive_epoch)
+        };
+
+        let Some(mut held) = held else {
+            let (identity, peer, addrs) = match self.connection_params() {
+                Ok(v) => v,
+                Err(FfiError::NotPaired) => return ReceiveResult::NotPaired,
+                Err(_) => return ReceiveResult::Unreachable,
+            };
+            let mut reached = None;
+            let opened = self.runtime.block_on(async {
+                let conn =
+                    Connection::open(identity, peer, &addrs, client::DEFAULT_OP_TIMEOUT).await?;
+                reached = Some(conn.peer_addr());
+                conn.hold().await
+            });
+            self.note_reachable(reached);
+            return match opened {
+                Ok(h) => {
+                    self.park_held(h, epoch);
+                    ReceiveResult::Ready
+                }
+                Err(ClientError::Unreachable) => ReceiveResult::Unreachable,
+                Err(e) => ReceiveResult::Failed {
+                    reason: e.to_string(),
+                },
+            };
+        };
+
+        let wait = Duration::from_millis(wait_ms.max(250) as u64);
+        match self.runtime.block_on(held.next_clip(wait)) {
+            Ok(Some(clip)) => {
+                self.park_held(held, epoch);
+                ReceiveResult::Clip {
+                    content_type: clip.content_type.into(),
+                    data: clip.body,
+                    source_name: clip.source_name,
+                }
             }
-            Err(ClientError::TimedOut) => BeamResult::TimedOut,
-            Err(ClientError::TooLarge { max_bytes }) => BeamResult::TooLarge { max_bytes },
-            Err(e) => BeamResult::Failed {
+            Ok(None) => {
+                self.park_held(held, epoch);
+                ReceiveResult::Idle
+            }
+            Err(e) => ReceiveResult::Failed {
                 reason: e.to_string(),
             },
         }
+    }
+
+    /// Close the push channel. Call when the app leaves the foreground: iOS will
+    /// suspend the socket anyway, and closing it lets the PC fall back to queueing.
+    pub fn stop_receiving(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.held = None;
+        st.receive_epoch += 1;
     }
 
     /// Fetch staged clip metadata for the keyboard's chip row (SPEC R6).
@@ -447,6 +548,45 @@ impl CoreHandle {
 }
 
 impl CoreHandle {
+    fn beam(&self, content_type: ContentType, body: &[u8], timeout_ms: u32) -> BeamResult {
+        let (identity, peer, addrs) = match self.connection_params() {
+            Ok(v) => v,
+            Err(FfiError::NotPaired) => return BeamResult::NotPaired,
+            Err(_) => return BeamResult::Unreachable,
+        };
+        let timeout = Duration::from_millis(timeout_ms.max(250) as u64);
+
+        let mut reached = None;
+        let result = self.runtime.block_on(async {
+            let mut conn = Connection::open(identity, peer, &addrs, timeout).await?;
+            reached = Some(conn.peer_addr());
+            conn.beam(content_type, body, "iPhone").await
+        });
+        self.note_reachable(reached);
+
+        match result {
+            Ok(clip_id) => BeamResult::Sent {
+                clip_id: hex::encode(clip_id),
+            },
+            Err(ClientError::Unreachable) => {
+                self.listener.on_event(CoreEvent::PeerUnreachable);
+                BeamResult::Unreachable
+            }
+            Err(ClientError::TimedOut) => BeamResult::TimedOut,
+            Err(ClientError::TooLarge { max_bytes }) => BeamResult::TooLarge { max_bytes },
+            Err(e) => BeamResult::Failed {
+                reason: e.to_string(),
+            },
+        }
+    }
+
+    fn park_held(&self, held: HeldConnection, epoch: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st.receive_epoch == epoch {
+            st.held = Some(held);
+        }
+    }
+
     /// Gather what a connection needs, or fail early if unpaired / undiscovered.
     fn connection_params(
         &self,
@@ -698,5 +838,112 @@ mod tests {
         relaunched.add_peer_hint("192.168.1.20".into(), 49517); // same as stored
         let (_, _, addrs) = relaunched.connection_params().unwrap();
         assert_eq!(addrs, vec![good, "10.0.0.7:49517".parse().unwrap()]);
+    }
+
+    /// A PC on its own thread and runtime (the handle owns a separate one) that pushes
+    /// `text` once the phone sends HOLD.
+    fn spawn_pc_thread(
+        pc: IdentityKeypair,
+        phone_pk: PeerKey,
+        text: &'static str,
+    ) -> std::net::SocketAddr {
+        use crate::frame::FrameCodec;
+        use crate::session::{Session, SessionAction, SessionEvent};
+        use futures_util::{SinkExt, StreamExt};
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut wire = tokio_util::codec::Framed::new(stream, FrameCodec);
+                let mut session = Session::new_pc(pc, vec![phone_pk], client::now_ms());
+                while let Some(Ok(frame)) = wire.next().await {
+                    let mut hold = false;
+                    for a in session.on_frame(&frame, client::now_ms()) {
+                        match a {
+                            SessionAction::Send(f) => wire.send(f).await.unwrap(),
+                            SessionAction::Emit(SessionEvent::HoldRequested) => hold = true,
+                            _ => {}
+                        }
+                    }
+                    if hold {
+                        let (f, _) = session
+                            .push_clip(
+                                ContentType::Text,
+                                text.as_bytes(),
+                                "Office PC",
+                                client::now_ms(),
+                            )
+                            .unwrap();
+                        wire.send(f).await.unwrap();
+                    }
+                }
+            });
+        });
+        addr
+    }
+
+    #[test]
+    fn receive_loop_opens_a_channel_then_delivers_a_push() {
+        let h = handle();
+        let pc = IdentityKeypair::from_seed([0x0C; 32]);
+        let phone_pk = {
+            let st = h.state.lock().unwrap();
+            PeerKey {
+                device_id: st.identity.device_id(),
+                public_key: st.identity.public_bytes(),
+            }
+        };
+        let addr = spawn_pc_thread(pc.clone(), phone_pk, "hello phone");
+        h.state.lock().unwrap().peers.push(PairingRecord::new(
+            &pc.device_id(),
+            &pc.public_bytes(),
+            "PC",
+            1,
+        ));
+        h.add_peer_hint(addr.ip().to_string(), addr.port());
+
+        assert!(matches!(h.receive_next_await(2000), ReceiveResult::Ready));
+        match h.receive_next_await(5000) {
+            ReceiveResult::Clip {
+                content_type: FfiContentType::Text,
+                data,
+                source_name,
+            } => {
+                assert_eq!(data, b"hello phone");
+                assert_eq!(source_name, "Office PC");
+            }
+            other => panic!("expected a clip, got {other:?}"),
+        }
+        assert!(
+            h.state.lock().unwrap().held.is_some(),
+            "channel kept for the next call"
+        );
+        h.stop_receiving();
+        assert!(h.state.lock().unwrap().held.is_none());
+    }
+
+    #[test]
+    fn receive_and_image_beam_guard_their_inputs() {
+        let h = handle();
+        assert!(matches!(
+            h.receive_next_await(300),
+            ReceiveResult::NotPaired
+        ));
+        assert!(matches!(
+            h.beam_image_await(b"hello".to_vec(), FfiContentType::Text, 500),
+            BeamResult::Failed { .. }
+        ));
+        assert!(matches!(
+            h.beam_image_await(vec![0u8; 16], FfiContentType::Png, 500),
+            BeamResult::Failed { .. }
+        ));
     }
 }

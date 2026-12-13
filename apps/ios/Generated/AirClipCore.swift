@@ -621,6 +621,15 @@ public protocol CoreHandleProtocol: AnyObject, Sendable {
     func addPeerHint(host: String, port: UInt16) 
     
     /**
+     * Beam PNG or JPEG bytes (PROTOCOL §8.3). The app converts HEIC and downsizes
+     * anything over the limit before calling; the core only checks and sends.
+     *
+     * `timeout_ms` bounds each stall, not the whole transfer: a 10 MB photo on slow
+     * Wi-Fi may take several seconds and still be healthy.
+     */
+    func beamImageAwait(data: Data, contentType: FfiContentType, timeoutMs: UInt32)  -> BeamResult
+    
+    /**
      * Beam text to the paired PC and wait for its acknowledgement.
      *
      * This is the hero path (SPEC R3): Action Button → intent → here → PC clipboard.
@@ -664,10 +673,25 @@ public protocol CoreHandleProtocol: AnyObject, Sendable {
     func peers()  -> [FfiPeer]
     
     /**
+     * One step of the foreground receive loop (PROTOCOL §8.4). Opens the push channel
+     * if there is none (returning `Ready`), otherwise waits up to `wait_ms` for a clip.
+     *
+     * Call from one background thread at a time, and only while the app is active;
+     * call [`Self::stop_receiving`] when it is not.
+     */
+    func receiveNextAwait(waitMs: UInt32)  -> ReceiveResult
+    
+    /**
      * Scan result from the pairing QR. Emits `PairingSas` once both sides agree on the
      * basis; nothing is stored until [`Self::confirm_sas`].
      */
     func startPairing(qrUrl: String, displayName: String) throws 
+    
+    /**
+     * Close the push channel. Call when the app leaves the foreground: iOS will
+     * suspend the socket anyway, and closing it lets the PC fall back to queueing.
+     */
+    func stopReceiving() 
     
 }
 /**
@@ -753,6 +777,25 @@ open func addPeerHint(host: String, port: UInt16)  {try! rustCall() {
         FfiConverterUInt16.lower(port),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Beam PNG or JPEG bytes (PROTOCOL §8.3). The app converts HEIC and downsizes
+     * anything over the limit before calling; the core only checks and sends.
+     *
+     * `timeout_ms` bounds each stall, not the whole transfer: a 10 MB photo on slow
+     * Wi-Fi may take several seconds and still be healthy.
+     */
+open func beamImageAwait(data: Data, contentType: FfiContentType, timeoutMs: UInt32) -> BeamResult  {
+    return try!  FfiConverterTypeBeamResult_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_airclip_core_fn_method_corehandle_beam_image_await(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(data),
+        FfiConverterTypeFfiContentType_lower(contentType),
+        FfiConverterUInt32.lower(timeoutMs),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -871,6 +914,23 @@ open func peers() -> [FfiPeer]  {
 }
     
     /**
+     * One step of the foreground receive loop (PROTOCOL §8.4). Opens the push channel
+     * if there is none (returning `Ready`), otherwise waits up to `wait_ms` for a clip.
+     *
+     * Call from one background thread at a time, and only while the app is active;
+     * call [`Self::stop_receiving`] when it is not.
+     */
+open func receiveNextAwait(waitMs: UInt32) -> ReceiveResult  {
+    return try!  FfiConverterTypeReceiveResult_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_airclip_core_fn_method_corehandle_receive_next_await(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(waitMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Scan result from the pairing QR. Emits `PairingSas` once both sides agree on the
      * basis; nothing is stored until [`Self::confirm_sas`].
      */
@@ -880,6 +940,18 @@ open func startPairing(qrUrl: String, displayName: String)throws   {try rustCall
             self.uniffiCloneHandle(),
         FfiConverterString.lower(qrUrl),
         FfiConverterString.lower(displayName),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Close the push channel. Call when the app leaves the foreground: iOS will
+     * suspend the socket anyway, and closing it lets the PC fall back to queueing.
+     */
+open func stopReceiving()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_airclip_core_fn_method_corehandle_stop_receiving(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -1282,6 +1354,8 @@ public enum FfiContentType: Equatable, Hashable {
     
     case text
     case url
+    case png
+    case jpeg
 
 
 
@@ -1307,6 +1381,10 @@ public struct FfiConverterTypeFfiContentType: FfiConverterRustBuffer {
         
         case 2: return .url
         
+        case 3: return .png
+        
+        case 4: return .jpeg
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -1321,6 +1399,14 @@ public struct FfiConverterTypeFfiContentType: FfiConverterRustBuffer {
         
         case .url:
             writeInt(&buf, Int32(2))
+        
+        
+        case .png:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .jpeg:
+            writeInt(&buf, Int32(4))
         
         }
     }
@@ -1459,6 +1545,129 @@ public func FfiConverterTypeFfiError_lift(_ buf: RustBuffer) throws -> FfiError 
 public func FfiConverterTypeFfiError_lower(_ value: FfiError) -> RustBuffer {
     return FfiConverterTypeFfiError.lower(value)
 }
+
+
+/**
+ * One step of the foreground app's receive loop (PROTOCOL §8.4).
+ *
+ * Swift calls [`CoreHandle::receive_next_await`] repeatedly while the app is active and
+ * reacts to each result; nothing here is an error the user must dismiss.
+ */
+
+public enum ReceiveResult: Equatable, Hashable {
+    
+    /**
+     * A push channel to the PC was just opened. Show "ready to receive".
+     */
+    case ready
+    /**
+     * The PC sent this. Text and URLs are UTF-8; images are PNG or JPEG bytes.
+     */
+    case clip(contentType: FfiContentType, data: Data, sourceName: String
+    )
+    /**
+     * Nothing arrived within the wait; the channel is still open. Call again.
+     */
+    case idle
+    case notPaired
+    /**
+     * No address for the PC answered. Retry after a pause.
+     */
+    case unreachable
+    /**
+     * The channel broke (PC quit, Wi-Fi changed). The next call dials again.
+     */
+    case failed(reason: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ReceiveResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReceiveResult: FfiConverterRustBuffer {
+    typealias SwiftType = ReceiveResult
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReceiveResult {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ready
+        
+        case 2: return .clip(contentType: try FfiConverterTypeFfiContentType.read(from: &buf), data: try FfiConverterData.read(from: &buf), sourceName: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 3: return .idle
+        
+        case 4: return .notPaired
+        
+        case 5: return .unreachable
+        
+        case 6: return .failed(reason: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ReceiveResult, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .ready:
+            writeInt(&buf, Int32(1))
+        
+        
+        case let .clip(contentType,data,sourceName):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeFfiContentType.write(contentType, into: &buf)
+            FfiConverterData.write(data, into: &buf)
+            FfiConverterString.write(sourceName, into: &buf)
+            
+        
+        case .idle:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .notPaired:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .unreachable:
+            writeInt(&buf, Int32(5))
+        
+        
+        case let .failed(reason):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReceiveResult_lift(_ buf: RustBuffer) throws -> ReceiveResult {
+    return try FfiConverterTypeReceiveResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReceiveResult_lower(_ value: ReceiveResult) -> RustBuffer {
+    return FfiConverterTypeReceiveResult.lower(value)
+}
+
 
 
 
@@ -1961,6 +2170,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_airclip_core_checksum_method_corehandle_add_peer_hint() != 30308) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_airclip_core_checksum_method_corehandle_beam_image_await() != 31319) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_airclip_core_checksum_method_corehandle_beam_text_await() != 30898) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1991,7 +2203,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_airclip_core_checksum_method_corehandle_peers() != 14651) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_airclip_core_checksum_method_corehandle_receive_next_await() != 61442) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_airclip_core_checksum_method_corehandle_start_pairing() != 20759) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_airclip_core_checksum_method_corehandle_stop_receiving() != 4801) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_airclip_core_checksum_constructor_corehandle_new() != 42201) {

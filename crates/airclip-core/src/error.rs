@@ -22,6 +22,8 @@ pub enum Error {
     UnknownFrameType(u8),
     #[error("unknown content type {0}")]
     UnknownContentType(u8),
+    #[error("invalid clip: {0}")]
+    InvalidClip(&'static str),
     #[error("cbor: {0}")]
     Cbor(String),
     #[error("crypto failure")] // deliberately unspecific; never leak which check failed

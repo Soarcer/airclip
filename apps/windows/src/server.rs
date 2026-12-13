@@ -464,6 +464,9 @@ fn handle_event(
             tracing::warn!(code, %msg, "peer reported an error");
             Ok(None)
         }
+        // PC-initiated sends land in the next change; until then a held connection
+        // simply idles out like any other.
+        SessionEvent::HoldRequested => Ok(None),
         SessionEvent::ClipAcked { .. }
         | SessionEvent::StageList(_)
         | SessionEvent::StageItem { .. } => Ok(None), // phone-role events

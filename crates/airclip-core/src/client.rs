@@ -7,6 +7,9 @@
 //!
 //! Sessions are deliberately short-lived (IOS-PLATFORM-NOTES §4): iOS cannot hold a
 //! socket in the background, so reconnecting per operation is the design, not a fallback.
+//! The one long-lived connection is [`HeldConnection`], which the foreground app keeps
+//! open so the PC can push to it (PROTOCOL §8.4); it ends when the app leaves the
+//! foreground.
 
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,7 +22,7 @@ use crate::crypto::IdentityKeypair;
 use crate::error::Error;
 use crate::frame::{Frame, FrameCodec, FrameType};
 use crate::pairing::{PairingAction, PairingRecord, PhonePairing, QrPayload};
-use crate::session::{PeerKey, Session, SessionAction, SessionEvent};
+use crate::session::{PeerKey, Session, SessionAction, SessionEvent, PING_INTERVAL_MS};
 use crate::stage::StageMeta;
 use crate::ContentType;
 
@@ -47,7 +50,7 @@ pub enum ClientError {
     TimedOut,
     /// Handshake rejected — wrong keys, unpaired, or an impostor.
     Rejected(String),
-    /// Payload exceeds MAX_TEXT_CLIP.
+    /// Payload exceeds the content type's limit (MAX_TEXT_CLIP or MAX_IMAGE_CLIP).
     TooLarge {
         max_bytes: u32,
     },
@@ -259,16 +262,30 @@ impl Connection {
         body: &[u8],
         source_name: &str,
     ) -> ClientResult<[u8; 8]> {
-        if body.len() > crate::MAX_TEXT_CLIP {
+        if body.len() > content_type.max_len() {
             return Err(ClientError::TooLarge {
-                max_bytes: crate::MAX_TEXT_CLIP as u32,
+                max_bytes: content_type.max_len() as u32,
             });
         }
 
-        let (frame, clip_id) = self
-            .session
-            .push_clip(content_type, body, source_name, now_ms())?;
-        send_frame(&mut self.wire, frame).await?;
+        let clip_id = if content_type.is_image() {
+            // PROTOCOL §8.3. Each frame is sealed just before it is written, so the only
+            // full-size buffer is the caller's.
+            let (begin, mut out) =
+                self.session
+                    .begin_clip(content_type, body, source_name, now_ms())?;
+            self.send_timed(begin).await?;
+            while let Some(chunk) = self.session.next_chunk(&mut out, body)? {
+                self.send_timed(chunk).await?;
+            }
+            out.clip_id
+        } else {
+            let (frame, clip_id) =
+                self.session
+                    .push_clip(content_type, body, source_name, now_ms())?;
+            send_frame(&mut self.wire, frame).await?;
+            clip_id
+        };
 
         loop {
             let reply = recv_frame(&mut self.wire, self.op_timeout).await?;
@@ -297,6 +314,30 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// A stalled write (the PC stopped reading) counts against the op timeout; a slow
+    /// but moving link does not, since each chunk gets the full budget.
+    async fn send_timed(&mut self, frame: Frame) -> ClientResult<()> {
+        tokio::time::timeout(self.op_timeout, send_frame(&mut self.wire, frame))
+            .await
+            .map_err(|_| ClientError::TimedOut)?
+    }
+
+    /// Hand this connection to the PC as its push channel (PROTOCOL §8.4).
+    pub async fn hold(mut self) -> ClientResult<HeldConnection> {
+        let frame = self.session.request_hold()?;
+        send_frame(&mut self.wire, frame).await?;
+        let now = tokio::time::Instant::now();
+        Ok(HeldConnection {
+            wire: self.wire,
+            session: self.session,
+            peer_addr: self.peer_addr,
+            last_sent: now,
+            last_heard: now,
+            ping_every: Duration::from_millis(PING_INTERVAL_MS),
+            dead_after: HELD_DEAD_AFTER,
+        })
     }
 
     /// Fetch staged clip metadata (PROTOCOL §8.2). One round trip; previews only.
@@ -350,6 +391,113 @@ impl Connection {
 
     pub fn peer(&self) -> Option<crate::DeviceId> {
         self.session.peer()
+    }
+}
+
+/// A clip the PC pushed down a held connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedClip {
+    pub content_type: ContentType,
+    pub body: Vec<u8>,
+    pub source_name: String,
+}
+
+/// No PONG (or anything else) for this long means the PC or the network is gone. Two
+/// missed pings: one can be lost to a Wi-Fi power-save hiccup without tearing down.
+const HELD_DEAD_AFTER: Duration = Duration::from_millis(2 * PING_INTERVAL_MS);
+
+/// The foreground app's push channel (PROTOCOL §8.4): the phone dialed, sent HOLD, and
+/// now waits for CLIP_PUSH / CLIP_BEGIN from the PC, pinging so neither side idles out.
+pub struct HeldConnection {
+    wire: Wire,
+    session: Session,
+    peer_addr: SocketAddr,
+    last_sent: tokio::time::Instant,
+    last_heard: tokio::time::Instant,
+    // Fields rather than constants so tests can run the keepalive in milliseconds.
+    ping_every: Duration,
+    dead_after: Duration,
+}
+
+impl HeldConnection {
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    /// Wait up to `wait` for the PC to push a clip. `Ok(None)` means nothing arrived and
+    /// the connection is still healthy; call again. Any error means it is gone: drop it
+    /// and dial again.
+    ///
+    /// Bounded waits rather than one endless future because the FFI caller runs this on
+    /// a current-thread runtime and must be able to stop between calls (app backgrounded).
+    pub async fn next_clip(&mut self, wait: Duration) -> ClientResult<Option<ReceivedClip>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let ping_every = self.ping_every;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now.duration_since(self.last_heard) >= self.dead_after {
+                return Err(ClientError::TimedOut);
+            }
+            if now >= deadline {
+                return Ok(None);
+            }
+            let ping_due = self.last_sent + ping_every;
+            if now >= ping_due {
+                let ping = self.session.ping()?;
+                send_frame(&mut self.wire, ping).await?;
+                self.last_sent = now;
+                continue;
+            }
+            let dead_at = self.last_heard + self.dead_after;
+            let wake = deadline.min(ping_due).min(dead_at);
+            let frame = match tokio::time::timeout_at(wake, self.wire.next()).await {
+                Err(_) => continue,
+                Ok(None) => return Err(ClientError::Rejected("PC closed the connection".into())),
+                Ok(Some(Err(e))) => return Err(ClientError::Protocol(e.to_string())),
+                Ok(Some(Ok(f))) => f,
+            };
+            self.last_heard = tokio::time::Instant::now();
+
+            let mut arrived = None;
+            for action in self.session.on_frame(&frame, now_ms()) {
+                match action {
+                    // The CLIP_ACK. Flushed before the clip is returned so the PC hears
+                    // "delivered" even if the caller is slow to come back.
+                    SessionAction::Send(f) => {
+                        send_frame(&mut self.wire, f).await?;
+                        self.last_sent = tokio::time::Instant::now();
+                    }
+                    SessionAction::Emit(SessionEvent::ClipArrived {
+                        content_type,
+                        body,
+                        source_name,
+                        ..
+                    }) => {
+                        arrived = Some(ReceivedClip {
+                            content_type,
+                            body,
+                            source_name,
+                        })
+                    }
+                    SessionAction::Emit(SessionEvent::PeerError { code, msg }) => {
+                        return Err(ClientError::Rejected(format!("{msg} (code {code})")));
+                    }
+                    SessionAction::Close(why) => return Err(ClientError::Rejected(why.into())),
+                    _ => {}
+                }
+            }
+            if arrived.is_some() {
+                return Ok(arrived);
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for HeldConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldConnection")
+            .field("peer", &self.session.peer().map(|p| p.hex()))
+            .finish_non_exhaustive()
     }
 }
 
@@ -625,5 +773,213 @@ mod tests {
         assert_eq!(addrs.len(), 2);
         assert!(addrs.iter().any(|a| a.is_ipv4()));
         assert!(addrs.iter().any(|a| a.is_ipv6()));
+    }
+
+    /// A PC that waits for HOLD, then pushes `clips` and reports how many were ACKed.
+    async fn spawn_pushing_pc(
+        clips: Vec<(ContentType, Vec<u8>)>,
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut wire = Framed::new(stream, FrameCodec);
+            let mut session = Session::new_pc(pc_id(), vec![peer_of(&phone_id())], now_ms());
+            let mut acked = 0;
+            let mut pushed = false;
+            while let Some(Ok(frame)) = wire.next().await {
+                let mut hold = false;
+                for action in session.on_frame(&frame, now_ms()) {
+                    match action {
+                        SessionAction::Send(f) => wire.send(f).await.unwrap(),
+                        SessionAction::Emit(SessionEvent::HoldRequested) => hold = true,
+                        SessionAction::Emit(SessionEvent::ClipAcked { status: 0, .. }) => {
+                            acked += 1
+                        }
+                        _ => {}
+                    }
+                }
+                if hold && !pushed {
+                    pushed = true;
+                    for (ct, body) in &clips {
+                        if ct.is_image() {
+                            let (begin, mut out) =
+                                session.begin_clip(*ct, body, "PC", now_ms()).unwrap();
+                            wire.send(begin).await.unwrap();
+                            while let Some(f) = session.next_chunk(&mut out, body).unwrap() {
+                                wire.send(f).await.unwrap();
+                            }
+                        } else {
+                            let (f, _) = session.push_clip(*ct, body, "PC", now_ms()).unwrap();
+                            wire.send(f).await.unwrap();
+                        }
+                    }
+                }
+                if pushed && acked == clips.len() {
+                    break;
+                }
+            }
+            let _ = done_tx.send(acked);
+        });
+        (addr, done_rx)
+    }
+
+    fn png(len: usize) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.resize(len, 0x42);
+        v
+    }
+
+    #[tokio::test]
+    async fn image_beam_round_trips_over_tcp() {
+        let (addr, _pc) = spawn_pc(vec![]).await;
+        let mut conn = Connection::open(phone_id(), peer_of(&pc_id()), &[addr], DEFAULT_OP_TIMEOUT)
+            .await
+            .unwrap();
+        let body = png(crate::CLIP_CHUNK_LEN * 3 + 7);
+        conn.beam(ContentType::Png, &body, "iPhone")
+            .await
+            .expect("chunked beam acked");
+
+        let too_big = png(crate::MAX_IMAGE_CLIP + 1);
+        assert!(matches!(
+            conn.beam(ContentType::Png, &too_big, "iPhone").await,
+            Err(ClientError::TooLarge { max_bytes }) if max_bytes as usize == crate::MAX_IMAGE_CLIP
+        ));
+    }
+
+    #[tokio::test]
+    async fn held_connection_receives_pc_pushes() {
+        let image = png(crate::CLIP_CHUNK_LEN + 100);
+        let (addr, acked) = spawn_pushing_pc(vec![
+            (ContentType::Text, b"from the PC".to_vec()),
+            (ContentType::Png, image.clone()),
+        ])
+        .await;
+        let conn = Connection::open(phone_id(), peer_of(&pc_id()), &[addr], DEFAULT_OP_TIMEOUT)
+            .await
+            .unwrap();
+        let mut held = conn.hold().await.unwrap();
+
+        let first = held
+            .next_clip(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.content_type, ContentType::Text);
+        assert_eq!(first.body, b"from the PC");
+        assert_eq!(first.source_name, "PC");
+        let second = held
+            .next_clip(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.content_type, ContentType::Png);
+        assert_eq!(second.body, image);
+
+        // ACKs went out before each clip was handed back, so the PC saw both delivered.
+        assert_eq!(acked.await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn held_connection_idles_then_reports_a_closed_pc() {
+        let (addr, _done) = spawn_pushing_pc(vec![]).await;
+        let conn = Connection::open(phone_id(), peer_of(&pc_id()), &[addr], DEFAULT_OP_TIMEOUT)
+            .await
+            .unwrap();
+        let mut held = conn.hold().await.unwrap();
+        // The fake PC ends its task right after HOLD (nothing to push), dropping the
+        // socket. A short wait may see Idle first; within a few it must see the close.
+        let mut saw_error = false;
+        for _ in 0..20 {
+            match held.next_clip(Duration::from_millis(100)).await {
+                Ok(None) => continue,
+                Ok(Some(c)) => panic!("unexpected clip {c:?}"),
+                Err(_) => {
+                    saw_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_error,
+            "a closed PC must surface as an error, not endless Idle"
+        );
+    }
+
+    /// A PC that completes the handshake and HOLD, then either answers PINGs normally
+    /// or goes silent while keeping the socket open (a PC that froze or lost Wi-Fi).
+    async fn spawn_hold_pc(answer_pings: bool) -> (SocketAddr, tokio::sync::watch::Receiver<u32>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (pings_tx, pings_rx) = tokio::sync::watch::channel(0u32);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut wire = Framed::new(stream, FrameCodec);
+            let mut session = Session::new_pc(pc_id(), vec![peer_of(&phone_id())], now_ms());
+            let mut held = false;
+            while let Some(Ok(frame)) = wire.next().await {
+                if frame.ty == FrameType::Ping {
+                    pings_tx.send_modify(|n| *n += 1);
+                }
+                if held && !answer_pings {
+                    continue; // read and discard: the socket stays open, nothing comes back
+                }
+                for action in session.on_frame(&frame, now_ms()) {
+                    match action {
+                        SessionAction::Send(f) => wire.send(f).await.unwrap(),
+                        SessionAction::Emit(SessionEvent::HoldRequested) => held = true,
+                        _ => {}
+                    }
+                }
+            }
+        });
+        (addr, pings_rx)
+    }
+
+    async fn held_to(addr: SocketAddr) -> HeldConnection {
+        let conn = Connection::open(phone_id(), peer_of(&pc_id()), &[addr], DEFAULT_OP_TIMEOUT)
+            .await
+            .unwrap();
+        let mut held = conn.hold().await.unwrap();
+        held.ping_every = Duration::from_millis(50);
+        held.dead_after = Duration::from_millis(400);
+        held
+    }
+
+    #[tokio::test]
+    async fn held_connection_pings_and_stays_up_while_the_pc_answers() {
+        let (addr, pings) = spawn_hold_pc(true).await;
+        let mut held = held_to(addr).await;
+        // Twice dead_after: only regular PONGs keep this alive.
+        for _ in 0..4 {
+            assert!(held
+                .next_clip(Duration::from_millis(200))
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert!(
+            *pings.borrow() >= 10,
+            "expected ~16 pings, saw {}",
+            *pings.borrow()
+        );
+    }
+
+    #[tokio::test]
+    async fn held_connection_detects_a_silent_pc() {
+        let (addr, pings) = spawn_hold_pc(false).await;
+        let mut held = held_to(addr).await;
+        let started = std::time::Instant::now();
+        let err = loop {
+            match held.next_clip(Duration::from_millis(100)).await {
+                Ok(None) => assert!(started.elapsed() < Duration::from_secs(3), "never gave up"),
+                Ok(Some(c)) => panic!("unexpected clip {c:?}"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, ClientError::TimedOut);
+        assert!(*pings.borrow() > 0, "it pinged before giving up");
     }
 }

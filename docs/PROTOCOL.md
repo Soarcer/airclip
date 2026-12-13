@@ -11,7 +11,8 @@ Design priorities, in order: (1) no plaintext content on the wire, (2) no secret
 ```
 Pair (once):  QR(pk_pc, host, port, token) → TCP → PAIR_* frames → SAS confirm → stored pairing
 Session (each connection): HELLO/HELLO_ACK (ephemeral X25519) → derive keys → encrypted frames
-Traffic:      CLIP_PUSH (phone→pc), STAGE_LIST/STAGE_GET (phone pulls pc clips), PING/PONG
+Traffic:      CLIP_PUSH / CLIP_BEGIN+CLIP_CHUNK (phone→pc, or pc→phone on a held connection),
+              STAGE_LIST/STAGE_GET (phone pulls pc clips), HOLD (phone opens a push channel), PING/PONG
 ```
 
 ## 2. Constants
@@ -22,6 +23,8 @@ DEFAULT_PORT          = 49517            # fixed default; actual port advertised
 MDNS_SERVICE          = "_airclip._tcp.local."
 MAX_FRAME_LEN         = 1_048_576        # 1 MiB hard cap, Phase 1
 MAX_TEXT_CLIP         = 262_144          # 256 KiB per SPEC R5
+MAX_IMAGE_CLIP        = 16_777_216       # 16 MiB; images are chunked (§8.3), never one frame
+CLIP_CHUNK_LEN        = 262_144          # largest CLIP_CHUNK data field
 STAGE_DEPTH           = 5                # staged clips retained on PC
 SESSION_IDLE_TIMEOUT  = 60 s             # either side may close after idle; reconnect is cheap
 PING_INTERVAL         = 20 s             # only while a session is intentionally held open
@@ -83,10 +86,13 @@ Every CBOR payload (the plaintext of handshake/pairing frames, the decrypted pla
 0x23 STAGE_LIST    encrypted   pc responds with metadata array
 0x24 STAGE_GET     encrypted   phone requests one staged clip body
 0x25 STAGE_ITEM    encrypted   pc sends the clip body
+0x26 HOLD          encrypted   phone: keep this connection open as the pc's push channel (§8.4)
 0x30 PING          encrypted   keepalive
 0x31 PONG          encrypted   keepalive reply
 0x3F ERROR         encrypted   error code + message, then close
-0x40–0x4F          reserved    chunked transfer (Phase 3 files/images)
+0x40 CLIP_BEGIN    encrypted   start of a chunked clip (images), either direction (§8.3)
+0x41 CLIP_CHUNK    encrypted   one piece of a chunked clip
+0x42–0x4F          reserved    files (Phase 3)
 ```
 
 Inner payloads (after decryption where applicable) are **CBOR maps** with integer keys (compact, schema documented per-type below). `serde` + `ciborium` in the Rust core.
@@ -95,7 +101,7 @@ Inner payloads (after decryption where applicable) are **CBOR maps** with intege
 
 ### 6.1 Handshake (Noise-style, static+ephemeral)
 
-The initiator is always the iPhone (Windows never dials the phone — iOS can't listen in background anyway). Both sides already hold each other's static `pk_id` from pairing.
+The initiator is always the iPhone (Windows never dials the phone — iOS can't listen in background anyway). PC-initiated sends travel over a connection the phone opened and handed over with HOLD (§8.4). Both sides already hold each other's static `pk_id` from pairing.
 
 ```
 HELLO (phone→pc), CBOR:
@@ -212,7 +218,8 @@ Either side deletes its record locally (Settings/tray menu). No wire message nee
 
 ```
 1: clip_id (bytes8)        # random; used in CLIP_ACK
-2: content_type (u8)       # 1 = text/plain;charset=utf-8, 2 = url. 3–9 reserved (png, jpeg, file…)
+2: content_type (u8)       # 1 = text/plain;charset=utf-8, 2 = url (CLIP_PUSH only)
+                           # 3 = image/png, 4 = image/jpeg (CLIP_BEGIN only, §8.3); 5–9 reserved
 3: body (bstr ≤ 256 KiB)
 4: created_at (u64 ms)     # source-device copy time, display only
 5: source_name (tstr)      # display only
@@ -220,7 +227,9 @@ Either side deletes its record locally (Settings/tray menu). No wire message nee
 
 Receiver behavior (PC): set clipboard via `SetClipboardData(CF_UNICODETEXT)` (convert UTF-8→UTF-16, also set `CFSTR_INLINE` URL format when type=2), fire toast "📋 from iPhone — <first 40 chars>". Reply `CLIP_ACK {1: clip_id, 2: status u8 (0=ok)}`. Phone treats missing ACK within 2 s as failure → R9 error surface.
 
-Receiver behavior (iPhone, in-app receive path): write to `UIPasteboard.general` **only from foreground app context**, show confirmation. (Keyboard path never touches the pasteboard — it inserts text directly; see IOS-PLATFORM-NOTES §5.)
+Receiver behavior (iPhone, in-app receive path, §8.4): write to `UIPasteboard.general` **only from foreground app context**, show confirmation. (Keyboard path never touches the pasteboard — it inserts text directly; see IOS-PLATFORM-NOTES §5.)
+
+Either receiver refuses a body that does not match its type: text/URL must be valid UTF-8, PNG must start with the 8-byte PNG signature, JPEG with `FF D8 FF`. Refusal closes the connection.
 
 ### 8.2 Staged pull (PC → iPhone)
 
@@ -235,6 +244,40 @@ STAGE_ITEM:     1: stage_id, 2: content_type, 3: body
 ```
 
 Previews are pre-truncated on the PC so the keyboard extension can render the list without fetching bodies — one round trip to show the row, a second only when the user taps an item. Total keyboard budget: connect+handshake+LIST ≤ 700 ms on warm Wi-Fi.
+
+Only text and URLs are staged. The keyboard inserts text and cannot insert an image, so images reach the phone by push (§8.4) instead.
+
+### 8.3 Chunked clips (images)
+
+Images (types 3–4) never travel in CLIP_PUSH. They are sent as one CLIP_BEGIN followed by CLIP_CHUNKs, so no frame comes near `MAX_FRAME_LEN` and a sender in a memory-capped iOS extension seals one chunk at a time.
+
+```
+CLIP_BEGIN: 1: clip_id (bytes8), 2: content_type (u8, 3 or 4), 3: total_len (u32, 1..=MAX_IMAGE_CLIP),
+            4: created_at (u64 ms), 5: source_name (tstr)
+CLIP_CHUNK: 1: clip_id (bytes8), 2: offset (u32), 3: data (bstr, 1..=CLIP_CHUNK_LEN)
+```
+
+Rules, each violation closing the connection:
+
+- One chunked clip in flight per connection; CLIP_BEGIN while one is open is an error.
+- Chunks carry the BEGIN's `clip_id` and arrive in order with no gaps: `offset` must equal the bytes received so far, and the sum must not pass `total_len`. AEAD counters (§6.3) stop reordering and replay but only require *increasing* counters; the offset check also catches a frame removed from the stream.
+- `total_len` over `MAX_IMAGE_CLIP` → ERROR 4. Paused PC → ERROR 5 at CLIP_BEGIN.
+- When the last byte arrives the receiver checks the body against its type (§8.1) and answers with the ordinary `CLIP_ACK {1: clip_id, 2: 0}`.
+
+The sender treats a stalled write (no progress for its op timeout) as failure, not the transfer's total time: a 10 MB photo on slow Wi-Fi is healthy at a few MB/s.
+
+### 8.4 PC-initiated send (held connection)
+
+The PC never dials the phone (ADR-3), and an iOS app cannot accept connections in the background. So the PC can send only while the **iOS app is in the foreground**, over a connection the phone opened for that purpose:
+
+1. While the app is active, the phone dials, completes the handshake and sends `HOLD {}`.
+2. That connection is now the PC's push channel. The PC may send CLIP_PUSH or CLIP_BEGIN+CLIP_CHUNK on it; the phone answers each with CLIP_ACK.
+3. The phone sends nothing else on it except PING (every `PING_INTERVAL`) and CLIP_ACK, and treats two missed PONGs as a dead PC: it closes and dials again.
+4. When the app leaves the foreground the phone closes the connection; the PC drops it as a push target.
+
+Enforcement: the PC must not push on a connection without HOLD, and a phone receiving a clip on a connection it did not hold closes it, since on such a connection it is mid-request and not listening for clips. HOLD sent by the PC, or sent twice, closes the connection. Beams, stage pulls and keyboard fetches keep using their own short connections, so a push never interleaves with a request/response exchange.
+
+PC behaviour when the user sends with no held connection: keep the latest such clip (one, in memory) for `OUTBOX_TTL` = 10 min and push it as soon as a phone sends HOLD; a newer send replaces it, and Pause or Quit clears it. A paused PC does not push.
 
 ## 9. Errors
 
@@ -260,4 +303,4 @@ Explicit non-goals of the model: resisting a compromised paired device; hiding m
 | Version | Change | Compatibility |
 |---|---|---|
 | 1 | Initial protocol. | — |
-| 2 | Key schedule adds `ss_ie`; salt prefix `airclip-v2`; HELLO_ACK MAC keyed by `k_confirm` instead of `ss_static` (§6.1, §6.2). Frames, CBOR keys and pairing messages unchanged. | Not wire-compatible with v1. QR, TXT and HELLO carry `v=2`; a v1 peer is rejected (HELLO gets ERROR 1). Existing pairing records stay valid: identity keys are unchanged, so no re-pairing is needed once both sides run v2. |
+| 2 | Key schedule adds `ss_ie`; salt prefix `airclip-v2`; HELLO_ACK MAC keyed by `k_confirm` instead of `ss_static` (§6.1, §6.2). Adds HOLD (0x26) and PC-initiated sends on a held connection (§8.4); adds PNG/JPEG content types and chunked transfer, CLIP_BEGIN (0x40) / CLIP_CHUNK (0x41) (§8.3). Existing frames, CBOR keys and pairing messages unchanged. | Not wire-compatible with v1. QR, TXT and HELLO carry `v=2`; a v1 peer is rejected (HELLO gets ERROR 1). Existing pairing records stay valid: identity keys are unchanged, so no re-pairing is needed once both sides run v2. |
