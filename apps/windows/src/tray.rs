@@ -17,6 +17,8 @@ pub enum Status {
     Idle,
     /// A phone is connected right now.
     Connected,
+    /// The iPhone app is open and holding a push channel: sends arrive immediately.
+    Listening,
     /// Beaming paused by the user.
     Paused,
 }
@@ -33,6 +35,10 @@ impl Status {
                 Some(n) => format!("AirClip — {n} connected"),
                 None => "AirClip — connected".into(),
             },
+            Status::Listening => match peer_name {
+                Some(n) => format!("AirClip — {n} ready to receive"),
+                None => "AirClip — iPhone ready to receive".into(),
+            },
             Status::Paused => "AirClip — paused".into(),
         }
     }
@@ -41,6 +47,9 @@ impl Status {
 /// Registry value name under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 pub const AUTOSTART_VALUE: &str = "AirClip";
 pub const AUTOSTART_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Global hotkey for "Send clipboard to iPhone": the PC's counterpart of the iPhone's
+/// Action Button. Three modifiers because two-modifier chords are mostly taken.
+pub const SEND_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+C";
 /// Named mutex for single-instance detection.
 pub const SINGLE_INSTANCE_MUTEX: &str = "Global\\AirClipSingleInstance";
 
@@ -48,6 +57,8 @@ pub const SINGLE_INSTANCE_MUTEX: &str = "Global\\AirClipSingleInstance";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenPairing,
+    /// Menu item or global hotkey: send the current clipboard to the iPhone (§8.4).
+    SendToPhone,
     SetPaused(bool),
     SetAutostart(bool),
     Quit,
@@ -100,8 +111,11 @@ mod win {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE};
     use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+        DispatchMessageW, GetMessageW, TranslateMessage, MSG, WM_HOTKEY,
     };
 
     /// Holds the single-instance mutex for the process lifetime.
@@ -208,20 +222,29 @@ mod win {
                 };
 
                 let menu = Menu::new();
+                // Tab: Windows menus right-align what follows as the shortcut column.
+                let send = MenuItem::new(
+                    format!("Send clipboard to iPhone\t{SEND_HOTKEY_LABEL}"),
+                    true,
+                    None,
+                );
                 let pair = MenuItem::new("Pair new iPhone…", true, None);
                 let pause = CheckMenuItem::new("Pause beaming", true, initial_paused, None);
                 let autostart =
                     CheckMenuItem::new("Start with Windows", true, initial_autostart, None);
                 let quit = MenuItem::new("Quit AirClip", true, None);
 
-                let (pair_id, pause_id, autostart_id, quit_id) = (
-                    pair.id().clone(),
-                    pause.id().clone(),
-                    autostart.id().clone(),
-                    quit.id().clone(),
-                );
+                let ids = MenuIds {
+                    send: send.id().clone(),
+                    pair: pair.id().clone(),
+                    pause: pause.id().clone(),
+                    autostart: autostart.id().clone(),
+                    quit: quit.id().clone(),
+                };
 
                 let build = (|| -> Result<_> {
+                    menu.append(&send)?;
+                    menu.append(&PredefinedMenuItem::separator())?;
                     menu.append(&pair)?;
                     menu.append(&PredefinedMenuItem::separator())?;
                     menu.append(&pause)?;
@@ -244,6 +267,22 @@ mod win {
                 };
                 let _ = ready_tx.send(Ok(()));
 
+                // Thread-level hotkey (no window): WM_HOTKEY lands in this thread's queue,
+                // which the loop below already pumps. A chord another app owns is not
+                // fatal; the menu item still works.
+                // SAFETY: registered and unregistered on this thread.
+                let hotkey = unsafe {
+                    RegisterHotKey(
+                        None,
+                        SEND_HOTKEY_ID,
+                        MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                        u32::from(b'C'),
+                    )
+                };
+                if let Err(e) = &hotkey {
+                    tracing::warn!(error = %e, "send hotkey unavailable (taken by another app?)");
+                }
+
                 // Menu events arrive on a global channel; translate to commands.
                 let menu_rx = MenuEvent::receiver();
                 let mut paused = initial_paused;
@@ -254,15 +293,7 @@ mod win {
                 loop {
                     // Drain any pending menu/tooltip work before blocking again.
                     while let Ok(ev) = menu_rx.try_recv() {
-                        let cmd = classify_menu_event(
-                            &ev.id,
-                            &pair_id,
-                            &pause_id,
-                            &autostart_id,
-                            &quit_id,
-                            &mut paused,
-                            &mut autostart_on,
-                        );
+                        let cmd = classify_menu_event(&ev.id, &ids, &mut paused, &mut autostart_on);
                         if let Some(cmd) = cmd {
                             let quitting = cmd == TrayCommand::Quit;
                             if cmd_tx.send(cmd).is_err() || quitting {
@@ -278,7 +309,17 @@ mod win {
                     // generate one, so the drains above run promptly.
                     let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
                     if !got.as_bool() {
+                        if hotkey.is_ok() {
+                            // SAFETY: same thread that registered it.
+                            let _ = unsafe { UnregisterHotKey(None, SEND_HOTKEY_ID) };
+                        }
                         return;
+                    }
+                    if msg.message == WM_HOTKEY && msg.wParam.0 == SEND_HOTKEY_ID as usize {
+                        if cmd_tx.send(TrayCommand::SendToPhone).is_err() {
+                            return;
+                        }
+                        continue;
                     }
                     unsafe {
                         let _ = TranslateMessage(&msg);
@@ -296,16 +337,32 @@ mod win {
 
     /// Pure mapping from a clicked menu id to a command; separated so it is testable
     /// without a desktop session.
+    struct MenuIds {
+        send: MenuId,
+        pair: MenuId,
+        pause: MenuId,
+        autostart: MenuId,
+        quit: MenuId,
+    }
+
+    const SEND_HOTKEY_ID: i32 = 1;
+
     fn classify_menu_event(
         clicked: &MenuId,
-        pair: &MenuId,
-        pause: &MenuId,
-        autostart: &MenuId,
-        quit: &MenuId,
+        ids: &MenuIds,
         paused_state: &mut bool,
         autostart_state: &mut bool,
     ) -> Option<TrayCommand> {
-        if clicked == pair {
+        let MenuIds {
+            send,
+            pair,
+            pause,
+            autostart,
+            quit,
+        } = ids;
+        if clicked == send {
+            Some(TrayCommand::SendToPhone)
+        } else if clicked == pair {
             Some(TrayCommand::OpenPairing)
         } else if clicked == pause {
             *paused_state = !*paused_state;
@@ -337,6 +394,10 @@ mod tests {
             "AirClip — Bernhard's iPhone connected"
         );
         assert_eq!(Status::Paused.tooltip(Some("x")), "AirClip — paused");
+        assert_eq!(
+            Status::Listening.tooltip(Some("Bernhard's iPhone")),
+            "AirClip — Bernhard's iPhone ready to receive"
+        );
         // Missing peer name must not produce a dangling "with".
         assert_eq!(Status::Idle.tooltip(None), "AirClip — paired");
     }

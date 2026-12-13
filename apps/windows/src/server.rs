@@ -2,10 +2,12 @@
 //!
 //! ADR-3: the PC only ever listens. One connection carries either a pairing exchange
 //! (plaintext PAIR_* frames) or a session (HELLO then encrypted frames); the first frame
-//! decides which.
+//! decides which. A session the phone turns into a push channel with HOLD is how the PC
+//! sends on its own initiative (PROTOCOL §8.4).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,6 +28,8 @@ use crate::keystore::Keystore;
 /// Unauthenticated connection attempts per address per minute (PROTOCOL §9 code 5).
 const RATE_LIMIT_PER_MIN: u32 = 20;
 const RATE_LIMIT_BAN_MS: u64 = 5 * 60 * 1000;
+/// How long a send made while no phone is listening waits for one (PROTOCOL §8.4).
+pub const OUTBOX_TTL_MS: u64 = 10 * 60 * 1000;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -57,6 +61,52 @@ pub enum AgentEvent {
     PairingFailed {
         reason: String,
     },
+    /// A phone opened a push channel: "Send to iPhone" will deliver immediately.
+    PhoneListening {
+        device_id: String,
+    },
+    /// The last push channel closed: sends now wait in the outbox.
+    PhoneStoppedListening,
+    /// The phone acknowledged a clip the PC sent it.
+    DeliveredToPhone {
+        content_type: ContentType,
+    },
+    /// A push could not be written; the phone will not get it.
+    SendFailed {
+        reason: String,
+    },
+}
+
+/// A clip the user asked to send to the phone. The body is shared, not copied, when
+/// more than one phone is listening.
+#[derive(Debug, Clone)]
+pub struct OutboundClip {
+    pub content_type: ContentType,
+    pub body: Arc<Vec<u8>>,
+    pub queued_ms: u64,
+}
+
+/// What [`AgentState::send_to_phone`] did with a clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// Handed to this many open push channels; `DeliveredToPhone` follows per ACK.
+    Pushing {
+        phones: usize,
+    },
+    /// No phone listening; kept for [`OUTBOX_TTL_MS`] and sent when one connects.
+    Queued,
+    Paused,
+    TooLarge {
+        max_bytes: usize,
+    },
+    /// The bytes are not what the content type says (should not happen for clipboard
+    /// reads; checked because the phone would close the connection on it).
+    Invalid,
+}
+
+struct Holder {
+    id: u64,
+    tx: mpsc::UnboundedSender<OutboundClip>,
 }
 
 /// Shared agent state. Cheap to clone; every connection task gets a handle.
@@ -83,6 +133,11 @@ pub struct AgentState {
     #[cfg(windows)]
     tray: Arc<Mutex<Option<crate::tray::TrayHandle>>>,
     rate: Arc<Mutex<RateLimiter>>,
+    /// Open push channels (PROTOCOL §8.4), one per phone connection that sent HOLD.
+    holders: Arc<Mutex<Vec<Holder>>>,
+    next_holder_id: Arc<AtomicU64>,
+    /// The latest send made while no phone was listening.
+    outbox: Arc<Mutex<Option<OutboundClip>>>,
 }
 
 /// Tray tooltip sink that silently does nothing before the shell exists.
@@ -127,6 +182,9 @@ impl AgentState {
             port: Arc::new(Mutex::new(DEFAULT_PORT)),
             #[cfg(windows)]
             tray: Arc::new(Mutex::new(None)),
+            holders: Arc::new(Mutex::new(Vec::new())),
+            next_holder_id: Arc::new(AtomicU64::new(1)),
+            outbox: Arc::new(Mutex::new(None)),
             rate: Arc::new(Mutex::new(RateLimiter::default())),
         }
     }
@@ -143,6 +201,82 @@ impl AgentState {
         *self.paused.lock().unwrap() = paused;
         if paused {
             self.stage.lock().unwrap().clear();
+            self.outbox.lock().unwrap().take();
+        }
+    }
+
+    /// Send a clip to the phone on the user's initiative (PROTOCOL §8.4): straight down
+    /// every open push channel, or into the one-slot outbox if none is open.
+    pub fn send_to_phone(&self, content_type: ContentType, body: Vec<u8>) -> SendOutcome {
+        if self.is_paused() {
+            return SendOutcome::Paused;
+        }
+        if body.len() > content_type.max_len() {
+            return SendOutcome::TooLarge {
+                max_bytes: content_type.max_len(),
+            };
+        }
+        if body.is_empty() || !content_type.matches_body(&body) {
+            return SendOutcome::Invalid;
+        }
+        tracing::info!(
+            bytes = body.len(),
+            ?content_type,
+            hash = %short_hash(&body),
+            "send to phone requested"
+        );
+        let clip = OutboundClip {
+            content_type,
+            body: Arc::new(body),
+            queued_ms: now_ms(),
+        };
+        let mut holders = self.holders.lock().unwrap();
+        holders.retain(|h| !h.tx.is_closed());
+        let mut phones = 0;
+        for h in holders.iter() {
+            if h.tx.send(clip.clone()).is_ok() {
+                phones += 1;
+            }
+        }
+        if phones > 0 {
+            self.outbox.lock().unwrap().take();
+            SendOutcome::Pushing { phones }
+        } else {
+            *self.outbox.lock().unwrap() = Some(clip);
+            SendOutcome::Queued
+        }
+    }
+
+    pub fn has_listening_phone(&self) -> bool {
+        self.holders
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| !h.tx.is_closed())
+    }
+
+    /// A phone sent HOLD. Returns the channel the session task drains, pre-loaded with
+    /// the outbox if it holds a send that has not expired.
+    fn register_holder(&self) -> (u64, mpsc::UnboundedReceiver<OutboundClip>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let id = self.next_holder_id.fetch_add(1, Ordering::Relaxed);
+        if let Some(clip) = self.outbox.lock().unwrap().take() {
+            if now_ms().saturating_sub(clip.queued_ms) <= OUTBOX_TTL_MS && !self.is_paused() {
+                let _ = tx.send(clip);
+            } else {
+                tracing::debug!("outbox clip expired before a phone connected");
+            }
+        }
+        self.holders.lock().unwrap().push(Holder { id, tx });
+        (id, rx)
+    }
+
+    fn unregister_holder(&self, id: u64) {
+        let mut holders = self.holders.lock().unwrap();
+        holders.retain(|h| h.id != id && !h.tx.is_closed());
+        if holders.is_empty() {
+            drop(holders);
+            self.emit(AgentEvent::PhoneStoppedListening);
         }
     }
 
@@ -350,53 +484,140 @@ async fn run_session(
     first: Frame,
     state: AgentState,
 ) -> Result<()> {
-    let mut session = Session::new_pc(state.identity.clone(), state.peer_keys(), now_ms());
-    session.set_paused(state.is_paused());
+    let mut ctx = SessionCtx::default();
+    let result = session_loop(wire, first, &state, &mut ctx).await;
+    // Runs on every exit path, including `?` above: a holder left registered would
+    // swallow sends meant for the outbox.
+    if let Some(id) = ctx.holder_id.take() {
+        state.unregister_holder(id);
+    }
+    if let Some(id) = ctx.connected_id.take() {
+        state.emit(AgentEvent::PeerDisconnected { device_id: id });
+    }
+    result
+}
 
-    let mut connected_id: Option<String> = None;
-    let mut frame = first;
+#[derive(Default)]
+struct SessionCtx {
+    connected_id: Option<String>,
+    holder_id: Option<u64>,
+}
+
+async fn session_loop(
+    wire: &mut Framed<TcpStream, FrameCodec>,
+    first: Frame,
+    state: &AgentState,
+    ctx: &mut SessionCtx,
+) -> Result<()> {
+    let mut session = Session::new_pc(state.identity.clone(), state.peer_keys(), now_ms());
+    let mut outbound: Option<mpsc::UnboundedReceiver<OutboundClip>> = None;
+    // Pushes awaiting CLIP_ACK, so the toast can say what arrived.
+    let mut unacked: HashMap<[u8; 8], ContentType> = HashMap::new();
+    let mut pending = Some(first);
 
     loop {
-        // Pause can be toggled from the tray mid-session.
-        session.set_paused(state.is_paused());
-
-        for action in session.on_frame(&frame, now_ms()) {
-            match action {
-                SessionAction::Send(f) => wire.send(f).await?,
-                SessionAction::Emit(event) => {
-                    if let Some(reply) =
-                        handle_event(event, &mut session, &state, &mut connected_id)?
-                    {
-                        wire.send(reply).await?;
+        if let Some(frame) = pending.take() {
+            // Pause can be toggled from the tray mid-session.
+            session.set_paused(state.is_paused());
+            for action in session.on_frame(&frame, now_ms()) {
+                match action {
+                    SessionAction::Send(f) => wire.send(f).await?,
+                    SessionAction::Emit(SessionEvent::HoldRequested) => {
+                        let (id, rx) = state.register_holder();
+                        ctx.holder_id = Some(id);
+                        outbound = Some(rx);
+                        let device_id = ctx.connected_id.clone().unwrap_or_default();
+                        tracing::info!(%device_id, "phone is listening for sends");
+                        state.emit(AgentEvent::PhoneListening { device_id });
                     }
-                }
-                SessionAction::Close(why) => {
-                    tracing::debug!(why, "closing session");
-                    if let Some(id) = connected_id.take() {
-                        state.emit(AgentEvent::PeerDisconnected { device_id: id });
+                    SessionAction::Emit(SessionEvent::ClipAcked { clip_id, status }) => {
+                        let Some(content_type) = unacked.remove(&clip_id) else {
+                            tracing::debug!("CLIP_ACK for a clip we did not push");
+                            continue;
+                        };
+                        if status == 0 {
+                            state.emit(AgentEvent::DeliveredToPhone { content_type });
+                        } else {
+                            state.emit(AgentEvent::SendFailed {
+                                reason: format!("the iPhone refused it (status {status})"),
+                            });
+                        }
                     }
-                    return Ok(());
+                    SessionAction::Emit(event) => {
+                        if let Some(reply) =
+                            handle_event(event, &mut session, state, &mut ctx.connected_id)?
+                        {
+                            wire.send(reply).await?;
+                        }
+                    }
+                    SessionAction::Close(why) => {
+                        tracing::debug!(why, "closing session");
+                        return Ok(());
+                    }
                 }
             }
         }
 
-        let next = tokio::time::timeout(
-            std::time::Duration::from_millis(airclip_core::session::SESSION_IDLE_TIMEOUT_MS),
-            wire.next(),
-        )
-        .await;
-
-        frame = match next {
-            Ok(Some(f)) => f.context("decoding session frame")?,
-            // Peer closed, or idle timeout elapsed (PROTOCOL §2).
-            Ok(None) | Err(_) => {
-                if let Some(id) = connected_id.take() {
-                    state.emit(AgentEvent::PeerDisconnected { device_id: id });
+        let idle = std::time::Duration::from_millis(airclip_core::session::SESSION_IDLE_TIMEOUT_MS);
+        tokio::select! {
+            // Framed::next is cancel-safe: a frame half-read when a push wins the race
+            // stays buffered for the next iteration.
+            next = tokio::time::timeout(idle, wire.next()) => match next {
+                Ok(Some(f)) => pending = Some(f.context("decoding session frame")?),
+                // Peer closed, or idle timeout elapsed (PROTOCOL §2). A held connection
+                // is pinged every 20 s, so only a dead phone reaches the timeout.
+                Ok(None) | Err(_) => return Ok(()),
+            },
+            Some(clip) = recv_outbound(&mut outbound) => {
+                match push_clip(wire, &mut session, &clip, &state.display_name).await {
+                    Ok(clip_id) => {
+                        unacked.insert(clip_id, clip.content_type);
+                    }
+                    Err(e) => {
+                        state.emit(AgentEvent::SendFailed { reason: e.to_string() });
+                        return Err(e);
+                    }
                 }
-                return Ok(());
             }
-        };
+        }
     }
+}
+
+/// Pending forever when this connection is not a push channel, so `select!` only ever
+/// wakes on the wire.
+async fn recv_outbound(
+    rx: &mut Option<mpsc::UnboundedReceiver<OutboundClip>>,
+) -> Option<OutboundClip> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Write one PC-initiated clip (PROTOCOL §8.1 or §8.3). The ACK comes back through the
+/// normal read path as `ClipAcked`.
+async fn push_clip(
+    wire: &mut Framed<TcpStream, FrameCodec>,
+    session: &mut Session,
+    clip: &OutboundClip,
+    source_name: &str,
+) -> Result<[u8; 8]> {
+    let body = clip.body.as_slice();
+    let clip_id = if clip.content_type.is_image() {
+        let (begin, mut out) =
+            session.begin_clip(clip.content_type, body, source_name, now_ms())?;
+        wire.send(begin).await?;
+        while let Some(chunk) = session.next_chunk(&mut out, body)? {
+            wire.send(chunk).await?;
+        }
+        out.clip_id
+    } else {
+        let (frame, clip_id) = session.push_clip(clip.content_type, body, source_name, now_ms())?;
+        wire.send(frame).await?;
+        clip_id
+    };
+    tracing::info!(bytes = body.len(), content_type = ?clip.content_type, "pushed clip to phone");
+    Ok(clip_id)
 }
 
 /// Translate a core event into agent-level effects, optionally producing a reply frame.
@@ -464,12 +685,11 @@ fn handle_event(
             tracing::warn!(code, %msg, "peer reported an error");
             Ok(None)
         }
-        // PC-initiated sends land in the next change; until then a held connection
-        // simply idles out like any other.
+        // Intercepted in `session_loop`, which owns the push channel.
         SessionEvent::HoldRequested => Ok(None),
-        SessionEvent::ClipAcked { .. }
-        | SessionEvent::StageList(_)
-        | SessionEvent::StageItem { .. } => Ok(None), // phone-role events
+        // Also intercepted in `session_loop`, which knows what was pushed.
+        SessionEvent::ClipAcked { .. } => Ok(None),
+        SessionEvent::StageList(_) | SessionEvent::StageItem { .. } => Ok(None), // phone-role events
     }
 }
 
@@ -607,5 +827,223 @@ mod tests {
         }
         // A minute later the window resets.
         assert!(rl.allow(ip, 60_001));
+    }
+
+    // ---- PC-initiated send (PROTOCOL §8.4) ----
+
+    fn fake_png(len: usize) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.resize(len, 0xAB);
+        v
+    }
+
+    /// A PC-side state that knows `phone` as a paired device, plus its event stream.
+    fn agent_for(phone: &IdentityKeypair) -> (AgentState, mpsc::UnboundedReceiver<AgentEvent>) {
+        let pc_id = IdentityKeypair::generate().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "airclip-agent-send-{}-{}",
+            std::process::id(),
+            short_hash(&pc_id.public_bytes())
+        ));
+        let keystore = Arc::new(Keystore::at(dir).unwrap());
+        let record = PairingRecord::new(&phone.device_id(), &phone.public_bytes(), "phone", NOW);
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            AgentState::new(pc_id, "Desk PC".into(), keystore, vec![record], tx),
+            rx,
+        )
+    }
+
+    #[test]
+    fn send_to_phone_checks_before_it_queues() {
+        let (_, _, state) = established();
+        assert_eq!(
+            state.send_to_phone(ContentType::Png, b"not a png".to_vec()),
+            SendOutcome::Invalid
+        );
+        assert_eq!(
+            state.send_to_phone(ContentType::Text, Vec::new()),
+            SendOutcome::Invalid
+        );
+        assert_eq!(
+            state.send_to_phone(
+                ContentType::Text,
+                vec![b'a'; ContentType::Text.max_len() + 1]
+            ),
+            SendOutcome::TooLarge {
+                max_bytes: ContentType::Text.max_len()
+            }
+        );
+        assert!(state.outbox.lock().unwrap().is_none());
+
+        state.set_paused(true);
+        assert_eq!(
+            state.send_to_phone(ContentType::Text, b"hi".to_vec()),
+            SendOutcome::Paused
+        );
+        assert!(state.outbox.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn outbox_holds_one_send_until_a_phone_listens() {
+        let (_, _, state) = established();
+        assert!(!state.has_listening_phone());
+        assert_eq!(
+            state.send_to_phone(ContentType::Text, b"first".to_vec()),
+            SendOutcome::Queued
+        );
+        // One slot: the newer send replaces the older one.
+        assert_eq!(
+            state.send_to_phone(ContentType::Png, fake_png(64)),
+            SendOutcome::Queued
+        );
+
+        let (id, mut rx) = state.register_holder();
+        assert!(state.has_listening_phone());
+        let got = rx.try_recv().expect("outbox flushed into the new channel");
+        assert_eq!(got.content_type, ContentType::Png);
+        assert!(rx.try_recv().is_err());
+        assert!(state.outbox.lock().unwrap().is_none());
+
+        // With a listener, sends go straight down the channel and skip the outbox.
+        assert_eq!(
+            state.send_to_phone(ContentType::Text, b"live".to_vec()),
+            SendOutcome::Pushing { phones: 1 }
+        );
+        assert_eq!(rx.try_recv().unwrap().body.as_slice(), b"live");
+        assert!(state.outbox.lock().unwrap().is_none());
+
+        state.unregister_holder(id);
+        assert!(!state.has_listening_phone());
+        assert_eq!(
+            state.send_to_phone(ContentType::Text, b"later".to_vec()),
+            SendOutcome::Queued
+        );
+    }
+
+    #[test]
+    fn expired_or_paused_outbox_is_not_delivered() {
+        let (_, _, state) = established();
+        state.send_to_phone(ContentType::Text, b"stale".to_vec());
+        state.outbox.lock().unwrap().as_mut().unwrap().queued_ms -= OUTBOX_TTL_MS + 1;
+        let (_, mut rx) = state.register_holder();
+        assert!(rx.try_recv().is_err());
+
+        let (_, _, state) = established();
+        state.send_to_phone(ContentType::Text, b"x".to_vec());
+        state.set_paused(true);
+        let (_, mut rx) = state.register_holder();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_dropped_channel_does_not_count_as_listening() {
+        let (_, _, state) = established();
+        let (_, rx) = state.register_holder();
+        drop(rx); // session task died without unregistering
+        assert!(!state.has_listening_phone());
+        assert_eq!(
+            state.send_to_phone(ContentType::Text, b"x".to_vec()),
+            SendOutcome::Queued
+        );
+    }
+
+    async fn next_event(
+        rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
+        want: impl Fn(&AgentEvent) -> bool,
+    ) -> AgentEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("event stream open");
+                if want(&ev) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("event in time")
+    }
+
+    /// The whole path over real TCP: core client dials, HOLDs, and the agent pushes a
+    /// queued text, a live text and a chunked image down the held connection.
+    #[tokio::test]
+    async fn phone_holding_a_connection_receives_pc_sends() {
+        use airclip_core::client::{Connection, DEFAULT_OP_TIMEOUT};
+        use std::time::Duration;
+
+        let phone = IdentityKeypair::generate().unwrap();
+        let (state, mut events) = agent_for(&phone);
+        let pc_key = peer_of(&state.identity);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, state.clone()));
+
+        // Sent before the phone is around: waits in the outbox.
+        assert_eq!(
+            state.send_to_phone(ContentType::Url, b"https://example.com/".to_vec()),
+            SendOutcome::Queued
+        );
+
+        let conn = Connection::open(phone.clone(), pc_key, &[addr], DEFAULT_OP_TIMEOUT)
+            .await
+            .unwrap();
+        let mut held = conn.hold().await.unwrap();
+        next_event(&mut events, |e| {
+            matches!(e, AgentEvent::PhoneListening { .. })
+        })
+        .await;
+
+        let wait = Duration::from_secs(5);
+        let first = held.next_clip(wait).await.unwrap().expect("outbox clip");
+        assert_eq!(first.content_type, ContentType::Url);
+        assert_eq!(first.body, b"https://example.com/");
+        assert_eq!(first.source_name, "Desk PC");
+        next_event(&mut events, |e| {
+            matches!(e, AgentEvent::DeliveredToPhone { .. })
+        })
+        .await;
+
+        assert_eq!(
+            state.send_to_phone(ContentType::Text, b"hello phone".to_vec()),
+            SendOutcome::Pushing { phones: 1 }
+        );
+        let text = held.next_clip(wait).await.unwrap().expect("live clip");
+        assert_eq!(text.body, b"hello phone");
+        next_event(&mut events, |e| {
+            matches!(
+                e,
+                AgentEvent::DeliveredToPhone {
+                    content_type: ContentType::Text
+                }
+            )
+        })
+        .await;
+
+        // Larger than one chunk, so it exercises CLIP_BEGIN + several CLIP_CHUNKs.
+        let png = fake_png(airclip_core::CLIP_CHUNK_LEN * 2 + 17);
+        assert_eq!(
+            state.send_to_phone(ContentType::Png, png.clone()),
+            SendOutcome::Pushing { phones: 1 }
+        );
+        let img = held.next_clip(wait).await.unwrap().expect("image");
+        assert_eq!(img.content_type, ContentType::Png);
+        assert_eq!(img.body, png);
+        next_event(&mut events, |e| {
+            matches!(
+                e,
+                AgentEvent::DeliveredToPhone {
+                    content_type: ContentType::Png
+                }
+            )
+        })
+        .await;
+
+        drop(held);
+        next_event(&mut events, |e| {
+            matches!(e, AgentEvent::PhoneStoppedListening)
+        })
+        .await;
+        assert!(!state.has_listening_phone());
     }
 }

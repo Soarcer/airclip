@@ -33,7 +33,7 @@ impl OwnWriteGuard {
 
 #[cfg(windows)]
 #[allow(unused_imports)] // get_text is used by the watcher thread and by tests
-pub use win::{get_text, set_text, spawn_watcher, ClipboardEvent};
+pub use win::{get_image, get_text, set_image, set_text, spawn_watcher, ClipboardEvent};
 
 #[cfg(windows)]
 mod win {
@@ -45,9 +45,12 @@ mod win {
     use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
         TranslateMessage, CW_USEDEFAULT, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -55,7 +58,15 @@ mod win {
     };
 
     const CF_UNICODETEXT: u32 = 13;
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
 
+    /// Registered formats browsers, Office and Paint use for lossless/raw image bytes.
+    /// The ids are per-session but stable once registered, so no caching is needed.
+    fn registered(name: &str) -> u32 {
+        // SAFETY: valid NUL-terminated wide string.
+        unsafe { RegisterClipboardFormatW(PCWSTR(to_wide(name).as_ptr())) }
+    }
     /// A locally-copied clip observed by the watcher.
     #[derive(Debug, Clone)]
     pub struct ClipboardEvent {
@@ -145,6 +156,130 @@ mod win {
             let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
             let _ = GlobalUnlock(hglobal);
             Ok(Some(text))
+        }
+    }
+
+    /// Copy `bytes` into a fresh HGLOBAL and hand it to the clipboard as `format`.
+    ///
+    /// # Safety
+    /// The clipboard must be open (and emptied) by this thread.
+    unsafe fn put_global(format: u32, bytes: &[u8]) -> Result<()> {
+        // SAFETY: caller holds the clipboard; on success the system owns the HGLOBAL.
+        unsafe {
+            let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))?;
+            let ptr = GlobalLock(hglobal) as *mut u8;
+            if ptr.is_null() {
+                bail!("GlobalLock failed");
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            let _ = GlobalUnlock(hglobal);
+            SetClipboardData(format, Some(HANDLE(hglobal.0)))?;
+        }
+        Ok(())
+    }
+
+    /// Read a whole HGLOBAL-backed format, bounded by `cap` bytes.
+    ///
+    /// # Safety
+    /// The clipboard must be open by this thread.
+    unsafe fn read_global(format: u32, cap: usize) -> Result<Option<Vec<u8>>> {
+        // SAFETY: caller holds the clipboard; the handle stays owned by the clipboard.
+        unsafe {
+            let Ok(handle) = GetClipboardData(format) else {
+                return Ok(None);
+            };
+            let hglobal = HGLOBAL(handle.0);
+            let len = GlobalSize(hglobal);
+            if len == 0 {
+                return Ok(None);
+            }
+            if len > cap {
+                bail!("clipboard image too large ({len} bytes)");
+            }
+            let ptr = GlobalLock(hglobal) as *const u8;
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            let out = std::slice::from_raw_parts(ptr, len).to_vec();
+            let _ = GlobalUnlock(hglobal);
+            Ok(Some(out))
+        }
+    }
+
+    /// Write an image clip from the wire: `CF_DIB` for every app, plus the original
+    /// bytes under "PNG"/"JFIF" so apps that understand them keep full fidelity.
+    pub fn set_image(
+        content_type: ContentType,
+        bytes: &[u8],
+        guard: &OwnWriteGuard,
+    ) -> Result<u32> {
+        // Decode before touching the clipboard: a bad image must not leave it empty.
+        let dib = crate::image_clip::wire_to_dib(content_type, bytes)?;
+        let raw_format = match content_type {
+            ContentType::Png => registered("PNG"),
+            ContentType::Jpeg => registered("JFIF"),
+            _ => bail!("not an image content type"),
+        };
+        {
+            let _lock = ClipboardLock::acquire()?;
+            // SAFETY: the clipboard is open on this thread.
+            unsafe {
+                EmptyClipboard()?;
+                put_global(CF_DIB, &dib)?;
+                if raw_format != 0 {
+                    // Best effort: CF_DIB alone is a complete clipboard image.
+                    if let Err(e) = put_global(raw_format, bytes) {
+                        tracing::debug!(error = %e, "raw image format not set");
+                    }
+                }
+            }
+        }
+        // SAFETY: no preconditions.
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        guard.record(seq);
+        Ok(seq)
+    }
+
+    /// Read the clipboard image as PNG, if there is one.
+    ///
+    /// Prefers the registered "PNG" format (already encoded, keeps alpha), then
+    /// `CF_DIBV5`, then `CF_DIB`; Windows synthesizes the DIB formats from each other.
+    pub fn get_image() -> Result<Option<(ContentType, Vec<u8>)>> {
+        let png_format = registered("PNG");
+        // A DIB is ~4 bytes/pixel; anything past this cannot become a ≤16 MiB PNG anyway
+        // without being a pathological image, and reading it would cost real memory.
+        const DIB_CAP: usize = 256 * 1024 * 1024;
+        let raw = {
+            let _lock = ClipboardLock::acquire()?;
+            // SAFETY: the clipboard is open on this thread.
+            unsafe {
+                if png_format != 0 && IsClipboardFormatAvailable(png_format).is_ok() {
+                    if let Some(png) = read_global(png_format, airclip_core::MAX_IMAGE_CLIP)? {
+                        if ContentType::Png.matches_body(&png) {
+                            return Ok(Some((ContentType::Png, png)));
+                        }
+                    }
+                }
+                let mut dib = None;
+                for format in [CF_DIBV5, CF_DIB] {
+                    if IsClipboardFormatAvailable(format).is_ok() {
+                        dib = read_global(format, DIB_CAP)?;
+                        if dib.is_some() {
+                            break;
+                        }
+                    }
+                }
+                dib
+            }
+        };
+        // Encode outside the lock: PNG encoding a screenshot takes tens of ms and the
+        // clipboard is a desktop-wide lock.
+        match raw {
+            Some(dib) => Ok(Some((
+                ContentType::Png,
+                crate::image_clip::dib_to_png(&dib)?,
+            ))),
+            None => Ok(None),
         }
     }
 

@@ -20,6 +20,10 @@ anyhow = "1.0"
 if-addrs = "0.15"          # enumerate local IPv4/IPv6 for the pairing QR (PROTOCOL §7.1)
 # Pure Rust; the QR grid and its tests run on every host, only the egui rendering is Windows-only.
 qrcode = "0.14"
+# Clipboard images (PROTOCOL §8.3): decode PNG/JPEG for CF_DIB, and DIB -> PNG when an app
+# copies only a bitmap. Pure Rust and portable, so the conversions are unit-tested on any
+# host; codecs limited to the three formats the clipboard path touches.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 
 # Windows-only integration (T-10..T-13). cfg-gated so the workspace
 # builds on non-Windows hosts for core development.
@@ -31,6 +35,7 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse", # RegisterHotKey
     "Win32_Graphics_Gdi",            # WNDCLASSW::hbrBackground
     "Win32_Security_Cryptography",
     "UI_Notifications",

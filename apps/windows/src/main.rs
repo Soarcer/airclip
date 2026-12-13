@@ -8,6 +8,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod clipboard;
+mod image_clip;
 mod keystore;
 mod pairing_window;
 mod server;
@@ -18,6 +19,7 @@ mod tray;
 use std::sync::Arc;
 
 use airclip_core::discovery::{Discovery, MdnsDiscovery};
+use airclip_core::ContentType;
 use anyhow::Result;
 use tokio::sync::mpsc;
 
@@ -186,6 +188,7 @@ fn run_shell(
                     .tray()
                     .set_status(if p { tray::Status::Paused } else { idle_status }, None);
             }
+            tray::TrayCommand::SendToPhone => send_clipboard_to_phone(&state),
             tray::TrayCommand::SetAutostart(on) => {
                 if let Err(e) = tray::set_autostart(on) {
                     tracing::warn!(error = %e, "autostart toggle failed");
@@ -293,12 +296,21 @@ async fn start_services(
         while let Some(event) = rx.recv().await {
             #[cfg(windows)]
             match &event {
-                AgentEvent::PeerConnected { .. } => state_for_events
-                    .tray()
-                    .set_status(tray::Status::Connected, None),
-                AgentEvent::PeerDisconnected { .. } => {
+                AgentEvent::PeerConnected { .. } if !state_for_events.has_listening_phone() => {
+                    state_for_events
+                        .tray()
+                        .set_status(tray::Status::Connected, None)
+                }
+                AgentEvent::PhoneListening { .. } if !state_for_events.is_paused() => {
+                    state_for_events
+                        .tray()
+                        .set_status(tray::Status::Listening, None)
+                }
+                AgentEvent::PeerDisconnected { .. } | AgentEvent::PhoneStoppedListening => {
                     let s = if state_for_events.is_paused() {
                         tray::Status::Paused
+                    } else if state_for_events.has_listening_phone() {
+                        tray::Status::Listening
                     } else {
                         tray::Status::Idle
                     };
@@ -342,6 +354,36 @@ fn handle_agent_event(event: AgentEvent, guard: &clipboard::OwnWriteGuard) {
             source_name,
             content_type,
         } => {
+            if content_type.is_image() {
+                #[cfg(windows)]
+                {
+                    match clipboard::set_image(content_type, &body, guard) {
+                        Ok(_) => tracing::info!(
+                            bytes = body.len(),
+                            ?content_type,
+                            "clipboard image updated"
+                        ),
+                        Err(e) => tracing::warn!(error = %e, "failed to set clipboard image"),
+                    }
+                    let what = if content_type == ContentType::Png {
+                        "PNG"
+                    } else {
+                        "JPEG"
+                    };
+                    let detail = format!("{what}, {} — paste anywhere", human_size(body.len()));
+                    if let Err(e) = toast::show(&format!("🖼 Image from {source_name}"), &detail)
+                    {
+                        tracing::debug!(error = %e, "toast failed (AUMID not registered?)");
+                    }
+                }
+                #[cfg(not(windows))]
+                tracing::info!(
+                    bytes = body.len(),
+                    ?content_type,
+                    "image received (no clipboard on this platform)"
+                );
+                return;
+            }
             // Phase 1 writes both Text and Url as CF_UNICODETEXT; PROTOCOL §8.1 also
             // wants CFSTR_INETURL set for Url, which lands with the richer paste work.
             tracing::debug!(?content_type, "writing clip to clipboard");
@@ -378,6 +420,85 @@ fn handle_agent_event(event: AgentEvent, guard: &clipboard::OwnWriteGuard) {
         AgentEvent::PeerDisconnected { device_id } => {
             tracing::info!(%device_id, "peer disconnected")
         }
+        AgentEvent::PhoneListening { device_id } => {
+            tracing::info!(%device_id, "phone holding a push channel")
+        }
+        AgentEvent::PhoneStoppedListening => tracing::info!("no phone listening"),
+        AgentEvent::DeliveredToPhone { content_type } => {
+            tracing::info!(?content_type, "phone acknowledged our clip");
+            notify("✓ Sent to iPhone", "It's on the iPhone clipboard.");
+        }
+        AgentEvent::SendFailed { reason } => {
+            tracing::warn!(%reason, "send to phone failed");
+            notify("Couldn't send to iPhone", &reason);
+        }
+    }
+}
+
+/// Tray menu / hotkey: send whatever is on the clipboard (PROTOCOL §8.4).
+///
+/// Text wins when both are present: Office and browsers put a bitmap next to copied
+/// text, and the text is what the user meant.
+fn send_clipboard_to_phone(state: &AgentState) {
+    #[cfg(windows)]
+    let clip: Option<(ContentType, Vec<u8>)> = match clipboard::get_text() {
+        Ok(Some(text)) if !text.is_empty() => {
+            Some((ContentType::classify(&text), text.into_bytes()))
+        }
+        _ => match clipboard::get_image() {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "clipboard image unreadable");
+                notify("Couldn't read the clipboard image", &e.to_string());
+                return;
+            }
+        },
+    };
+    #[cfg(not(windows))]
+    let clip: Option<(ContentType, Vec<u8>)> = None;
+
+    let Some((content_type, body)) = clip else {
+        notify("Nothing to send", "Copy some text or an image first.");
+        return;
+    };
+    let size = body.len();
+    match state.send_to_phone(content_type, body) {
+        server::SendOutcome::Pushing { .. } => {}
+        server::SendOutcome::Queued => notify(
+            "Waiting for your iPhone",
+            "Open AirClip on the iPhone within 10 minutes to receive it.",
+        ),
+        server::SendOutcome::Paused => {
+            notify("AirClip is paused", "Resume from the tray menu to send.")
+        }
+        server::SendOutcome::TooLarge { max_bytes } => notify(
+            "Too large to send",
+            &format!(
+                "{} — the limit is {}.",
+                human_size(size),
+                human_size(max_bytes)
+            ),
+        ),
+        server::SendOutcome::Invalid => {
+            notify("Couldn't send", "The clipboard content looks damaged.")
+        }
+    }
+}
+
+fn notify(title: &str, body: &str) {
+    #[cfg(windows)]
+    if let Err(e) = toast::show(title, body) {
+        tracing::debug!(error = %e, "toast failed (AUMID not registered?)");
+    }
+    #[cfg(not(windows))]
+    println!("{title}: {body}");
+}
+
+fn human_size(bytes: usize) -> String {
+    match bytes {
+        b if b >= 1024 * 1024 => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+        b if b >= 1024 => format!("{} KB", b.div_ceil(1024)),
+        b => format!("{b} bytes"),
     }
 }
 

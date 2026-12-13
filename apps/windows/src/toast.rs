@@ -51,7 +51,7 @@ pub fn toast_xml(title: &str, body: &str) -> String {
 }
 
 #[cfg(windows)]
-pub use win::show_clip_arrived;
+pub use win::{show, show_clip_arrived};
 
 #[cfg(windows)]
 mod win {
@@ -65,8 +65,12 @@ mod win {
     pub const AUMID: &str = "com.narrion.AirClip";
 
     pub fn show_clip_arrived(preview: &str, source: &str) -> Result<()> {
-        let title = format!("📋 from {source}");
-        let xml = toast_xml(&title, preview);
+        show(&format!("📋 from {source}"), preview)
+    }
+
+    /// Plain two-line toast for status the user needs but did not watch happen.
+    pub fn show(title: &str, body: &str) -> Result<()> {
+        let xml = toast_xml(title, body);
 
         let doc = XmlDocument::new()?;
         doc.LoadXml(&windows::core::HSTRING::from(xml))?;
