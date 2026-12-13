@@ -5,7 +5,7 @@ members = ["crates/airclip-core", "apps/windows"]
 [workspace.package]
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/narrion/airclip"
+repository = "https://github.com/Soarcer/airclip"
 
 [workspace.dependencies]
 tokio = { version = "1.53", features = ["rt", "net", "io-util", "time", "sync", "macros"] }

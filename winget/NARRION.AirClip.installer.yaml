@@ -1,3 +1,5 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+
 # T-13 — winget installer manifest (draft; not submitted until v1 ships).
 # Validate locally with:  winget validate --manifest winget\
 PackageIdentifier: NARRION.AirClip
@@ -15,9 +17,9 @@ InstallerSwitches:
   Custom: LAUNCHATSTARTUP=1
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/narrion/airclip/releases/download/v0.1.0/AirClip-0.1.0-x86_64.msi
+    InstallerUrl: https://github.com/Soarcer/airclip/releases/download/v0.1.0/AirClip-0.1.0-x86_64.msi
     # Filled in by the release job from the built MSI.
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     ProductCode: '{6F3A9C42-2B8E-4E5D-9A1F-7C0D5E8B4A16}'
 ManifestType: installer
-ManifestVersion: 1.6.0
+ManifestVersion: 1.10.0

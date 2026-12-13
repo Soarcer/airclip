@@ -1,14 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+
 PackageIdentifier: NARRION.AirClip
 PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: NARRION LLC
 PublisherUrl: https://github.com/narrion
-PublisherSupportUrl: https://github.com/narrion/airclip/issues
+PublisherSupportUrl: https://github.com/Soarcer/airclip/issues
 Author: Bernhard
 PackageName: AirClip
-PackageUrl: https://github.com/narrion/airclip
+PackageUrl: https://github.com/Soarcer/airclip
 License: MIT
-LicenseUrl: https://github.com/narrion/airclip/blob/main/LICENSE
+LicenseUrl: https://github.com/Soarcer/airclip/blob/main/LICENSE
 ShortDescription: LAN-only, end-to-end encrypted clipboard bridge between iPhone and Windows.
 Description: |-
   AirClip moves text and URLs between an iPhone and a Windows PC over your local
@@ -31,6 +33,6 @@ Tags:
 ReleaseNotes: |-
   First preview. iPhone → PC beaming, QR pairing with emoji verification, and the
   Windows tray agent.
-ReleaseNotesUrl: https://github.com/narrion/airclip/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/Soarcer/airclip/releases/tag/v0.1.0
 ManifestType: defaultLocale
-ManifestVersion: 1.6.0
+ManifestVersion: 1.10.0

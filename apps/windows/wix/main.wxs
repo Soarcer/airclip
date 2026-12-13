@@ -41,7 +41,7 @@
     <Media Id="1" Cabinet="media1.cab" EmbedCab="yes" CompressionLevel="high" />
 
     <Property Id="ARPPRODUCTICON" Value="ProductICO" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/narrion/airclip" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Soarcer/airclip" />
     <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
 
     <!-- Ticked by default: an agent that is not running cannot receive a beam, and the
