@@ -125,3 +125,16 @@ Full two-device matrix: pair/unpair/re-pair, beam under weak RSSI, PC sleep/wake
 - [x] T-13 pairing window + MSI — eframe QR/SAS/success window, WiX MSI (firewall rule,
       AUMID, optional autostart), winget manifests. MSI not yet built on a clean VM.
 - [ ] T-14 integration + TestFlight
+
+### Post-review hardening (2026-12-13, branch `claude/plan-v2-build`)
+
+- [x] Agent builds, tests and lints on Linux; CI checks it there too
+- [x] One clipboard own-write guard per agent (beamed clips were re-staged)
+- [x] Pause clears the stage ring, blocks staging and answers stage requests empty
+- [x] Protocol v2: `ss_ie` + key-confirmed HELLO_ACK (closes phone-key KCI)
+- [x] Last-good PC addresses persisted in the pairing record (cold-launch dial)
+- [x] cargo-deny (bans, licenses, sources) in CI; advisories reported, non-blocking
+- [x] Stale `packages/protocol` scaffolding removed
+- [x] Strict CBOR (no trailing bytes), shared `ContentType::classify`, mDNS goodbye on Quit
+- [ ] Windows runtime verification of the above (tray, clipboard, pause) on a real PC
+- [ ] v2 handshake against the iOS app on a device

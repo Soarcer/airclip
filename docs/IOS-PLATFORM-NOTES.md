@@ -36,6 +36,7 @@ Every constraint here is load-bearing for the design. Read before proposing iOS 
   - Fetch happens **only on user tap** (refresh chip), never automatically on keyboard appearance — latency budget aside, auto-fetch on every keyboard load is an App Review and battery red flag.
 - Memory ceiling ≈ 60 MB (jetsam). Current-thread runtime, no caching of bodies beyond the tapped item, previews only in the list (PROTOCOL §8.2 is designed for this).
 - Keyboard cannot present the camera, so pairing always happens in the main app.
+- **App Review 4.4.1:** a keyboard must stay usable *without* Full Access and may not launch any app other than Settings. A keyboard that is only a chip row plus a "turn on Full Access" explainer risks rejection, so T-09 needs real typing keys. Fetch-on-tap plus `insertText` already avoids the host-app-launch trap.
 - Insertion via `textDocumentProxy.insertText(_:)`; secure text fields (`isSecureTextEntry`) suppress third-party keyboards entirely — document as FAQ ("why can't I use it in password fields": Apple blocks all custom keyboards there; workaround is in-app receive → system paste).
 
 ## 6. Share extension

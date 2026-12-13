@@ -51,7 +51,7 @@ cargo fmt --all                         # required before commit
 
 Windows agent can be built and unit-tested on any host; clipboard/tray integration tests require Windows (cfg-gated `#[cfg(windows)]`). iOS builds happen in Xcode on the maintainer's Mac — Claude Code prepares Swift sources and bindings; do not attempt to run `xcodebuild` unless on macOS.
 
-Toolchain note: the crypto dependencies are commented out in `crates/airclip-core/Cargo.toml` until T-02; they require rustup ≥ 1.85 (edition2024 in `zeroize_derive`/`cpufeatures`). T-02 uncomments them.
+Toolchain note: the crypto dependencies (active since T-02) need Rust ≥ 1.85 for edition2024 in `zeroize_derive`/`cpufeatures`.
 
 ## Testing without two devices
 

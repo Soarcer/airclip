@@ -1,7 +1,6 @@
 //! airclip-core — shared protocol, crypto, and session logic.
 //!
 //! Platform-free by rule (see CLAUDE.md #5). Normative spec: docs/PROTOCOL.md.
-//! Modules are stubs pending tasks T-01..T-06 in docs/PHASE-1-TASKS.md.
 
 pub mod cbor;
 pub mod client;
@@ -20,9 +19,6 @@ pub mod ffi;
 // generated Swift links against.
 #[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();
-// pub mod discovery;   // T-05
-// #[cfg(feature = "ffi")]
-// pub mod ffi;         // T-06
 
 /// PROTOCOL.md §2 — change requires a protocol doc amendment.
 pub const PROTOCOL_VERSION: u8 = 2;
