@@ -16,7 +16,7 @@ use crate::frame::FrameType;
 use crate::{DeviceId, PROTOCOL_VERSION};
 
 /// HKDF salt prefix, PROTOCOL §6.2.
-const KDF_SALT_PREFIX: &[u8] = b"airclip-v1";
+const KDF_SALT_PREFIX: &[u8] = b"airclip-v2";
 
 /// 64-emoji SAS table (PROTOCOL §7.2). **Order is protocol-normative** — reordering or
 /// substituting entries silently breaks pairing against any other build. Single-codepoint
@@ -164,27 +164,32 @@ pub fn verify_mac(key: &[u8; 32], msg: &[u8], tag: &[u8]) -> bool {
     blake3::keyed_hash(key, msg) == Hash::from(tag)
 }
 
-/// Directional session keys (PROTOCOL §6.2).
+/// Directional session keys plus the HELLO_ACK confirmation key (PROTOCOL §6.2).
 pub struct SessionKeys {
     pub p2c: Zeroizing<[u8; 32]>,
     pub c2p: Zeroizing<[u8; 32]>,
+    /// Keys the HELLO_ACK MAC. Only a holder of `sk_id_pc` (or `eph_i`) can compute it,
+    /// because it depends on `ss_ie`; `ss_static` alone is not enough.
+    pub confirm: Zeroizing<[u8; 32]>,
 }
 
 /// HKDF-SHA256 per PROTOCOL §6.2.
 ///
-/// `ikm = ss_ee ‖ ss_si ‖ ss_static`, `salt = "airclip-v1" ‖ id_phone ‖ id_pc`.
+/// `ikm = ss_ee ‖ ss_si ‖ ss_ie ‖ ss_static`, `salt = "airclip-v2" ‖ id_phone ‖ id_pc`.
 /// Both roles must pass the device ids in the same order regardless of who is calling,
 /// or the two sides derive different keys.
 pub fn derive_session_keys(
     ss_ee: &[u8; 32],
     ss_si: &[u8; 32],
+    ss_ie: &[u8; 32],
     ss_static: &[u8; 32],
     device_id_phone: &DeviceId,
     device_id_pc: &DeviceId,
 ) -> Result<SessionKeys> {
-    let mut ikm = Zeroizing::new(Vec::with_capacity(96));
+    let mut ikm = Zeroizing::new(Vec::with_capacity(128));
     ikm.extend_from_slice(ss_ee);
     ikm.extend_from_slice(ss_si);
+    ikm.extend_from_slice(ss_ie);
     ikm.extend_from_slice(ss_static);
 
     let mut salt = Vec::with_capacity(KDF_SALT_PREFIX.len() + 32);
@@ -195,9 +200,12 @@ pub fn derive_session_keys(
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
     let mut p2c = Zeroizing::new([0u8; 32]);
     let mut c2p = Zeroizing::new([0u8; 32]);
+    let mut confirm = Zeroizing::new([0u8; 32]);
     hk.expand(b"p2c", p2c.as_mut()).map_err(|_| Error::Crypto)?;
     hk.expand(b"c2p", c2p.as_mut()).map_err(|_| Error::Crypto)?;
-    Ok(SessionKeys { p2c, c2p })
+    hk.expand(b"ack", confirm.as_mut())
+        .map_err(|_| Error::Crypto)?;
+    Ok(SessionKeys { p2c, c2p, confirm })
 }
 
 /// One direction of the AEAD channel: a key plus its counter.
@@ -457,51 +465,60 @@ mod tests {
         let ss_static_p = phone.dh(&pc.public_bytes());
         let ss_ee_p = eph_phone.dh(&eph_pc.public_bytes());
         let ss_si_p = phone.dh(&eph_pc.public_bytes());
-        let ks_phone =
-            derive_session_keys(&ss_ee_p, &ss_si_p, &ss_static_p, &id_phone, &id_pc).unwrap();
+        let ss_ie_p = eph_phone.dh(&pc.public_bytes());
+        let ks_phone = derive_session_keys(
+            &ss_ee_p,
+            &ss_si_p,
+            &ss_ie_p,
+            &ss_static_p,
+            &id_phone,
+            &id_pc,
+        )
+        .unwrap();
 
         // PC side — mirrored operations, same values.
         let ss_static_c = pc.dh(&phone.public_bytes());
         let ss_ee_c = eph_pc.dh(&eph_phone.public_bytes());
         let ss_si_c = eph_pc.dh(&phone.public_bytes());
-        let ks_pc =
-            derive_session_keys(&ss_ee_c, &ss_si_c, &ss_static_c, &id_phone, &id_pc).unwrap();
+        let ss_ie_c = pc.dh(&eph_phone.public_bytes());
+        let ks_pc = derive_session_keys(
+            &ss_ee_c,
+            &ss_si_c,
+            &ss_ie_c,
+            &ss_static_c,
+            &id_phone,
+            &id_pc,
+        )
+        .unwrap();
 
         assert_eq!(*ss_static_p, *ss_static_c);
         assert_eq!(*ss_ee_p, *ss_ee_c);
         assert_eq!(*ss_si_p, *ss_si_c, "ss_si must mirror across roles");
+        assert_eq!(*ss_ie_p, *ss_ie_c, "ss_ie must mirror across roles");
         assert_eq!(*ks_phone.p2c, *ks_pc.p2c);
         assert_eq!(*ks_phone.c2p, *ks_pc.c2p);
+        assert_eq!(*ks_phone.confirm, *ks_pc.confirm);
         assert_ne!(*ks_phone.p2c, *ks_phone.c2p, "directions must differ");
+        assert_ne!(*ks_phone.confirm, *ks_phone.p2c);
+        assert_ne!(*ks_phone.confirm, *ks_phone.c2p);
     }
 
     #[test]
     fn session_keys_change_with_any_input() {
-        let base = derive_session_keys(
-            &[1; 32],
-            &[2; 32],
-            &[3; 32],
-            &DeviceId([4; 16]),
-            &DeviceId([5; 16]),
-        )
-        .unwrap();
-        let diff_ee = derive_session_keys(
-            &[9; 32],
-            &[2; 32],
-            &[3; 32],
-            &DeviceId([4; 16]),
-            &DeviceId([5; 16]),
-        )
-        .unwrap();
-        let diff_id = derive_session_keys(
-            &[1; 32],
-            &[2; 32],
-            &[3; 32],
-            &DeviceId([9; 16]),
-            &DeviceId([5; 16]),
-        )
-        .unwrap();
-        assert_ne!(*base.p2c, *diff_ee.p2c);
+        let ids = (DeviceId([4; 16]), DeviceId([5; 16]));
+        let derive = |ins: [[u8; 32]; 4], phone: &DeviceId, pc: &DeviceId| {
+            derive_session_keys(&ins[0], &ins[1], &ins[2], &ins[3], phone, pc).unwrap()
+        };
+        let base_in = [[1; 32], [2; 32], [3; 32], [6; 32]];
+        let base = derive(base_in, &ids.0, &ids.1);
+        for i in 0..4 {
+            let mut changed = base_in;
+            changed[i] = [9; 32];
+            let k = derive(changed, &ids.0, &ids.1);
+            assert_ne!(*base.p2c, *k.p2c, "ikm part {i}");
+            assert_ne!(*base.confirm, *k.confirm, "ikm part {i}");
+        }
+        let diff_id = derive(base_in, &DeviceId([9; 16]), &ids.1);
         assert_ne!(*base.p2c, *diff_id.p2c, "device ids are salt material");
     }
 

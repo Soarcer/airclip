@@ -25,7 +25,7 @@ uniffi::setup_scaffolding!();
 // pub mod ffi;         // T-06
 
 /// PROTOCOL.md §2 — change requires a protocol doc amendment.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const DEFAULT_PORT: u16 = 49_517;
 pub const MDNS_SERVICE: &str = "_airclip._tcp.local.";
 pub const MAX_FRAME_LEN: u32 = 1_048_576;

@@ -669,7 +669,7 @@ mod tests {
         let pc_id = pc_identity();
         let pc = PcPairing::with_token(&pc_id, "Bernhard's PC (office)", hosts(), [0x11; 16], NOW);
         let url = pc.qr_url();
-        assert!(url.starts_with("airclip://pair?v=1&"));
+        assert!(url.starts_with("airclip://pair?v=2&"));
         let parsed = QrPayload::parse(&url).unwrap();
         assert_eq!(parsed, pc.qr_payload());
         assert_eq!(parsed.display_name, "Bernhard's PC (office)");
@@ -681,9 +681,10 @@ mod tests {
         let good = PcPairing::with_token(&pc_identity(), "PC", hosts(), [1; 16], NOW).qr_url();
 
         let cases: Vec<(String, &str)> = vec![
-            ("https://pair?v=1".into(), "wrong scheme"),
-            ("airclip://other?v=1".into(), "wrong host"),
-            (good.replace("v=1", "v=2"), "unsupported version"),
+            ("https://pair?v=2".into(), "wrong scheme"),
+            ("airclip://other?v=2".into(), "wrong host"),
+            (good.replace("v=2", "v=1"), "v1 QR"),
+            (good.replace("v=2", "v=3"), "unsupported version"),
             (good.replace("&tok=", "&xok="), "missing token"),
             (good.replace("&pk=", "&xk="), "missing pk"),
         ];

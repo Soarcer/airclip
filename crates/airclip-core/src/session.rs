@@ -307,18 +307,14 @@ impl Session {
         };
         let eph_pk_r = eph.public_bytes();
 
-        // ACK mac covers eph_pk_r ‖ eph_pk_i (PROTOCOL §6.1).
-        let mut ack_basis = Vec::with_capacity(64);
-        ack_basis.extend_from_slice(&eph_pk_r);
-        ack_basis.extend_from_slice(&eph_pk_i);
-        let ack_mac = crypto::keyed_mac(&ss_static, &ack_basis);
-
-        // PROTOCOL §6.2, PC side: ss_si mirrors the phone's static⇄our-ephemeral DH.
+        // PROTOCOL §6.2, PC side: ss_si and ss_ie mirror the phone's DHs.
         let ss_ee = eph.dh(&eph_pk_i);
         let ss_si = eph.dh(&peer.public_key);
+        let ss_ie = self.identity.dh(&eph_pk_i);
         let keys = match crypto::derive_session_keys(
             &ss_ee,
             &ss_si,
+            &ss_ie,
             &ss_static,
             &initiator,
             &self.identity.device_id(),
@@ -326,6 +322,10 @@ impl Session {
             Ok(k) => k,
             Err(_) => return self.fail("key derivation failed"),
         };
+
+        // PROTOCOL §6.1: keyed by k_confirm, not ss_static, so a stolen phone key
+        // cannot forge it (key-compromise impersonation of the PC).
+        let ack_mac = crypto::keyed_mac(&keys.confirm, &ack_basis(&eph_pk_r, &eph_pk_i));
 
         let Ok(payload) = MapBuilder::new()
             .bytes(key::EPH_PK_R, &eph_pk_r)
@@ -362,22 +362,15 @@ impl Session {
             return self.fail("HELLO_ACK without pending handshake");
         };
 
-        let ss_static = self.identity.dh(&peer.public_key);
-        let mut ack_basis = Vec::with_capacity(64);
-        ack_basis.extend_from_slice(&eph_pk_r);
-        ack_basis.extend_from_slice(&eph_pk_i);
-        if !crypto::verify_mac(&ss_static, &ack_basis, &mac) {
-            // Proves the responder holds sk_id_pc — this is what stops an evil-twin
-            // mDNS record from completing a session (PROTOCOL §10).
-            return self.fail("HELLO_ACK mac mismatch");
-        }
-
         // PROTOCOL §6.2, phone side.
+        let ss_static = self.identity.dh(&peer.public_key);
         let ss_ee = eph.dh(&eph_pk_r);
         let ss_si = self.identity.dh(&eph_pk_r);
+        let ss_ie = eph.dh(&peer.public_key);
         let keys = match crypto::derive_session_keys(
             &ss_ee,
             &ss_si,
+            &ss_ie,
             &ss_static,
             &self.identity.device_id(),
             &peer.device_id,
@@ -385,6 +378,12 @@ impl Session {
             Ok(k) => k,
             Err(_) => return self.fail("key derivation failed"),
         };
+
+        if !crypto::verify_mac(&keys.confirm, &ack_basis(&eph_pk_r, &eph_pk_i), &mac) {
+            // k_confirm depends on ss_ie = DH(eph_i, id_pc): only the holder of sk_id_pc
+            // can produce this, even if our own identity key has leaked (PROTOCOL §10).
+            return self.fail("HELLO_ACK mac mismatch");
+        }
 
         // Phone transmits on p2c and receives on c2p.
         self.channel = Some(AeadChannel::new(keys.p2c, keys.c2p));
@@ -670,6 +669,14 @@ impl Session {
 
 /// Canonical bytes the HELLO MAC covers.
 ///
+/// HELLO_ACK MAC input: `eph_pk_r ‖ eph_pk_i` (PROTOCOL §6.1).
+fn ack_basis(eph_pk_r: &PublicKeyBytes, eph_pk_i: &PublicKeyBytes) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    out[..32].copy_from_slice(eph_pk_r);
+    out[32..].copy_from_slice(eph_pk_i);
+    out
+}
+
 /// PROTOCOL §6.1 says "fields 1..4 serialized" without pinning an encoding. We define it
 /// as the CBOR map containing exactly keys 1–4 in ascending order — deterministic, and
 /// re-derivable by the verifier from the parsed values. Documented in PROTOCOL.md §6.1.
@@ -834,6 +841,76 @@ mod tests {
                 .on_frame(&Frame::new(FrameType::HelloAck, forged), NOW)
                 .as_slice(),
             [SessionAction::Close("HELLO_ACK mac mismatch")]
+        ));
+    }
+
+    #[test]
+    fn hello_ack_keyed_only_by_phone_secrets_is_rejected() {
+        // Key-compromise impersonation (PROTOCOL §6.1, §10): with the phone's identity key
+        // leaked, ss_static, ss_si and ss_ee are all computable without sk_id_pc. v1 keyed
+        // the ACK MAC with ss_static, so that sufficed to pose as the PC. v2 keys it with
+        // k_confirm, which also needs ss_ie = DH(eph_i, id_pc).
+        const PHONE_EPH: [u8; 32] = [0x5A; 32];
+        let (ph_id, pc_id) = identities();
+        let eph_pk_i = EphemeralKeypair::from_seed(PHONE_EPH).public_bytes();
+        let eph_r = EphemeralKeypair::from_seed([0x66; 32]);
+        let eph_pk_r = eph_r.public_bytes();
+        let basis = ack_basis(&eph_pk_r, &eph_pk_i);
+
+        let ss_static = ph_id.dh(&pc_id.public_bytes());
+        let without_ss_ie = crypto::derive_session_keys(
+            &eph_r.dh(&eph_pk_i),
+            &ph_id.dh(&eph_pk_r),
+            &[0u8; 32],
+            &ss_static,
+            &ph_id.device_id(),
+            &pc_id.device_id(),
+        )
+        .unwrap();
+
+        for mac_key in [*ss_static, *without_ss_ie.confirm] {
+            let (mut phone, _) = Session::start_phone_with_ephemeral(
+                ph_id.clone(),
+                peer_of(&pc_id),
+                NOW,
+                EphemeralKeypair::from_seed(PHONE_EPH),
+            )
+            .unwrap();
+            let ack = MapBuilder::new()
+                .bytes(key::EPH_PK_R, &eph_pk_r)
+                .bytes(key::ACK_MAC, &crypto::keyed_mac(&mac_key, &basis))
+                .to_vec()
+                .unwrap();
+            assert!(matches!(
+                phone
+                    .on_frame(&Frame::new(FrameType::HelloAck, ack), NOW)
+                    .as_slice(),
+                [SessionAction::Close("HELLO_ACK mac mismatch")]
+            ));
+            assert!(!phone.is_established());
+        }
+    }
+
+    #[test]
+    fn honest_hello_ack_mac_uses_confirm_key() {
+        // Positive control for the test above: the same fixed ephemeral completes a
+        // handshake with the real PC, so the rejection there is about the key, not setup.
+        let (ph_id, pc_id) = identities();
+        let (mut phone, hello) = Session::start_phone_with_ephemeral(
+            ph_id.clone(),
+            peer_of(&pc_id),
+            NOW,
+            EphemeralKeypair::from_seed([0x5A; 32]),
+        )
+        .unwrap();
+        let mut pc = Session::new_pc(pc_id, vec![peer_of(&ph_id)], NOW);
+        let ack = match pc.on_frame(&hello, NOW).as_slice() {
+            [SessionAction::Send(f), ..] => f.clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(matches!(
+            phone.on_frame(&ack, NOW).as_slice(),
+            [SessionAction::Emit(SessionEvent::Established { .. })]
         ));
     }
 

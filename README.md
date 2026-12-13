@@ -93,7 +93,7 @@ than a mock.
 cargo run -p airclip-windows -- --pair
 
 # Terminal 2 — paste the printed airclip:// URL
-cargo run -p airclip-windows -- --simulate-peer "airclip://pair?v=1&..."
+cargo run -p airclip-windows -- --simulate-peer "airclip://pair?v=2&..."
 ```
 
 Expect a full transcript — `PAIR_REQ → PAIR_ACK → SAS → PAIR_CONFIRM`, then

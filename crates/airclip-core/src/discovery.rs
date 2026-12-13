@@ -277,7 +277,7 @@ mod tests {
         let pairs = TxtRecord::new(id(), "PC").to_pairs();
         let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, vec!["v", "id", "nm"]);
-        assert_eq!(pairs[0].1, "1");
+        assert_eq!(pairs[0].1, "2");
         assert_eq!(pairs[1].1, id().hex());
     }
 
@@ -287,13 +287,13 @@ mod tests {
             TxtRecord::parse(vec![("id", &*id().hex())]).is_err(),
             "missing v"
         );
-        assert!(TxtRecord::parse(vec![("v", "1")]).is_err(), "missing id");
+        assert!(TxtRecord::parse(vec![("v", "2")]).is_err(), "missing id");
         assert!(
-            TxtRecord::parse(vec![("v", "1"), ("id", "zzzz")]).is_err(),
+            TxtRecord::parse(vec![("v", "2"), ("id", "zzzz")]).is_err(),
             "non-hex id"
         );
         assert!(
-            TxtRecord::parse(vec![("v", "1"), ("id", "aabb")]).is_err(),
+            TxtRecord::parse(vec![("v", "2"), ("id", "aabb")]).is_err(),
             "short id"
         );
     }
@@ -301,14 +301,18 @@ mod tests {
     #[test]
     fn txt_rejects_other_protocol_versions() {
         let hex = id().hex();
-        assert!(TxtRecord::parse(vec![("v", "2"), ("id", &*hex)]).is_err());
+        assert!(
+            TxtRecord::parse(vec![("v", "1"), ("id", &*hex)]).is_err(),
+            "a v1 PC cannot complete a v2 handshake"
+        );
+        assert!(TxtRecord::parse(vec![("v", "3"), ("id", &*hex)]).is_err());
     }
 
     #[test]
     fn txt_ignores_unknown_keys() {
         let hex = id().hex();
         let t = TxtRecord::parse(vec![
-            ("v", "1"),
+            ("v", "2"),
             ("id", &*hex),
             ("nm", "PC"),
             ("future", "whatever"),
@@ -321,7 +325,7 @@ mod tests {
     fn txt_tolerates_missing_name() {
         // nm is display-only; a peer without one is still dialable.
         let hex = id().hex();
-        let t = TxtRecord::parse(vec![("v", "1"), ("id", &*hex)]).unwrap();
+        let t = TxtRecord::parse(vec![("v", "2"), ("id", &*hex)]).unwrap();
         assert_eq!(t.name, "");
     }
 

@@ -1,4 +1,4 @@
-# AirClip Wire Protocol v1
+# AirClip Wire Protocol v2
 
 Status: **Normative.** Code must conform to this document. Wire-format changes require bumping `PROTOCOL_VERSION` and a compatibility note here.
 
@@ -17,7 +17,7 @@ Traffic:      CLIP_PUSH (phone→pc), STAGE_LIST/STAGE_GET (phone pulls pc clips
 ## 2. Constants
 
 ```
-PROTOCOL_VERSION      = 1
+PROTOCOL_VERSION      = 2
 DEFAULT_PORT          = 49517            # fixed default; actual port advertised via mDNS
 MDNS_SERVICE          = "_airclip._tcp.local."
 MAX_FRAME_LEN         = 1_048_576        # 1 MiB hard cap, Phase 1
@@ -45,7 +45,7 @@ The Windows agent registers:
 ```
 Service:  <device_id_hex>._airclip._tcp.local.
 Port:     actual bound port (tries DEFAULT_PORT, else ephemeral)
-TXT:      v=1  id=<device_id_hex>  nm=<display name, UTF-8 ≤ 32 bytes>
+TXT:      v=2  id=<device_id_hex>  nm=<display name, UTF-8 ≤ 32 bytes>
 ```
 
 The iPhone browses for `_airclip._tcp` **only when it needs a connection** (app foreground, intent execution, keyboard fetch) — no continuous browsing. Resolution → connect to the first address that completes TCP within 800 ms (Happy-Eyeballs-lite across IPv4/IPv6/interfaces).
@@ -97,7 +97,7 @@ The initiator is always the iPhone (Windows never dials the phone — iOS can't 
 
 ```
 HELLO (phone→pc), CBOR:
-  1: protocol_version (u8) = 1
+  1: protocol_version (u8) = 2
   2: initiator_device_id (bytes16)
   3: eph_pk_i (bytes32)            # fresh X25519 ephemeral per session
   4: ts (u64, unix ms)             # replay window check, ±120 s
@@ -116,19 +116,33 @@ The MAC proves the initiator holds the paired identity key without signatures. P
 ```
 HELLO_ACK (pc→phone), CBOR:
   1: eph_pk_r (bytes32)
-  2: mac (bytes32)                 # BLAKE3-keyed(k=ss_static, msg=eph_pk_r ‖ eph_pk_i)
+  2: mac (bytes32)                 # BLAKE3-keyed(k=k_confirm, msg=eph_pk_r ‖ eph_pk_i)
 ```
+
+The phone derives the session keys (§6.2) before checking this MAC, and closes silently on
+mismatch. `k_confirm` depends on `ss_ie`, which only a holder of `sk_id_pc` can compute
+on the PC side, so a valid HELLO_ACK proves the responder is the paired PC *even if the
+phone's own identity key has leaked*. v1 keyed this MAC with `ss_static`, which the phone
+can compute alone: anyone holding `sk_id_phone` could pose as the PC to that phone
+(key-compromise impersonation).
 
 ### 6.2 Key derivation
 
 ```
-ss_ee   = X25519(eph_sk_local, eph_pk_remote)
-ss_si   = X25519(sk_id_phone,  eph_pk_pc)     # phone side; mirrored on pc
-ikm     = ss_ee ‖ ss_si ‖ ss_static
-salt    = "airclip-v1" ‖ device_id_phone ‖ device_id_pc
-k_p2c   = HKDF-SHA256(ikm, salt, info="p2c", 32)   # phone→pc key
-k_c2p   = HKDF-SHA256(ikm, salt, info="c2p", 32)   # pc→phone key
+ss_ee     = X25519(eph_sk_local, eph_pk_remote)
+ss_si     = X25519(sk_id_phone, eph_pk_r)      # pc side: X25519(eph_sk_r, pk_id_phone)
+ss_ie     = X25519(eph_sk_i, pk_id_pc)         # pc side: X25519(sk_id_pc, eph_pk_i)
+ikm       = ss_ee ‖ ss_si ‖ ss_ie ‖ ss_static
+salt      = "airclip-v2" ‖ device_id_phone ‖ device_id_pc
+k_p2c     = HKDF-SHA256(ikm, salt, info="p2c", 32)   # phone→pc key
+k_c2p     = HKDF-SHA256(ikm, salt, info="c2p", 32)   # pc→phone key
+k_confirm = HKDF-SHA256(ikm, salt, info="ack", 32)   # HELLO_ACK MAC key only
 ```
+
+The four DH terms are those of Noise KK: `ss_si` authenticates the phone to the PC
+(implicitly: a PC talking to a HELLO it cannot answer derives keys nobody else holds),
+`ss_ie` authenticates the PC to the phone, and `ss_ee` gives forward secrecy.
+`k_confirm` is used for nothing but the HELLO_ACK MAC.
 
 Ephemerals are zeroized after derivation (`zeroize` crate). Compromise of a device later does not decrypt past sessions (forward secrecy via `ss_ee`).
 
@@ -143,7 +157,7 @@ Pairing bootstraps trust. It must survive a hostile LAN (coffee shop): a passive
 ### 7.1 QR payload (displayed by Windows tray)
 
 ```
-airclip://pair?v=1
+airclip://pair?v=2
   &id=<device_id_pc hex>
   &pk=<pk_id_pc base64url>
   &nm=<display name, urlencoded>
@@ -166,8 +180,8 @@ airclip://pair?v=1
 3. PC validates token (unexpired, unused). PAIR_ACK (pc→phone):
      1: eph_pk_r (bytes32)
 4. Both compute sas_input = X25519(eph) ‖ pk_id_phone ‖ pk_id_pc ‖ pair_token
-   sas = BLAKE3(sas_input)[0..4] → mapped to 4 emoji from a fixed 64-emoji table
-   (indices: 6 bits per emoji from the 32-bit digest = 4 × 6 bits, high bits first).
+   sas = BLAKE3(sas_input)[0..4] read big-endian → mapped to 4 emoji from a fixed 64-emoji table
+   (indices: 6 bits per emoji, high bits first; 4 × 6 = 24 bits, so the low byte is unused).
 5. Both screens show the 4 emoji. User confirms match on the phone.
 6. PAIR_CONFIRM (phone→pc): 1: mac = BLAKE3-keyed(k=X25519(sk_id_phone, pk_id_pc), msg=sas_input)
 7. PC verifies mac (proves the phone owns pk_id_phone AND both saw the same SAS basis).
@@ -229,11 +243,19 @@ Previews are pre-truncated on the PC so the keyboard extension can render the li
 | Threat | Mitigation |
 |---|---|
 | Passive LAN sniffing | AEAD on all content frames; handshake carries no secrets |
-| Active MITM at pairing | SAS emoji comparison (32-bit), token TTL/single-use |
-| Active MITM post-pairing | Static-key MACs in HELLO/HELLO_ACK; attacker lacks `sk_id` |
+| Active MITM at pairing | SAS emoji comparison (24-bit: 1 in 16.7 M per attempt), token TTL/single-use, rate limiting |
+| Active MITM post-pairing | Static-key MAC in HELLO; HELLO_ACK keyed by `k_confirm` (needs `sk_id_pc`); attacker lacks `sk_id` |
+| Phone identity key leaked | Attacker can pose as the phone to the PC, but not as the PC to the phone (v2 `ss_ie`/`k_confirm`; v1 allowed both) |
 | Replay of frames | Strictly-increasing per-direction nonce counters; HELLO ts window |
 | Evil twin mDNS record | mDNS is a hint only; handshake authenticates |
 | Device theft | Keys sealed in Keychain/DPAPI; unpair from the other device stops nothing remotely (documented limitation — content requires *live* proximity anyway) |
 | Malicious clipboard content | Receivers treat body as inert data; PC never auto-executes; URL type does not auto-open |
 
 Explicit non-goals of the model: resisting a compromised paired device; hiding metadata (frame sizes/timing) from the LAN; off-LAN operation.
+
+## 11. Version history
+
+| Version | Change | Compatibility |
+|---|---|---|
+| 1 | Initial protocol. | — |
+| 2 | Key schedule adds `ss_ie`; salt prefix `airclip-v2`; HELLO_ACK MAC keyed by `k_confirm` instead of `ss_static` (§6.1, §6.2). Frames, CBOR keys and pairing messages unchanged. | Not wire-compatible with v1. QR, TXT and HELLO carry `v=2`; a v1 peer is rejected (HELLO gets ERROR 1). Existing pairing records stay valid: identity keys are unchanged, so no re-pairing is needed once both sides run v2. |
