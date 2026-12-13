@@ -109,17 +109,21 @@ fn run_agent(runtime: &tokio::runtime::Runtime, open_pairing: bool) -> Result<()
     let started = runtime.block_on(start_services(open_pairing, tip_tx))?;
     runtime.spawn(server::serve(started.listener, started.state.clone()));
 
+    // Held for the life of the shell. Dropping it after Quit withdraws the record with a
+    // goodbye packet, so phones stop seeing a PC that is gone (mem::forget never did).
+    let mdns = started.mdns;
+
     #[cfg(windows)]
-    {
-        run_shell(started.state, started.pairing_view, open_pairing, tip_rx)
-    }
+    let result = run_shell(started.state, started.pairing_view, open_pairing, tip_rx);
     #[cfg(not(windows))]
-    {
+    let result = {
         // No tray or window off-Windows; just keep the server alive.
         let _ = (&started.state, &started.pairing_view, open_pairing, tip_rx);
         runtime.block_on(std::future::pending::<()>());
         Ok(())
-    }
+    };
+    drop(mdns);
+    result
 }
 
 /// Everything the shell needs once async setup has finished.
@@ -127,6 +131,7 @@ struct Started {
     state: AgentState,
     listener: tokio::net::TcpListener,
     pairing_view: pairing_window::SharedView,
+    mdns: Option<MdnsDiscovery>,
 }
 
 /// The tray/window shell. Owns the main thread and blocks until Quit.
@@ -322,14 +327,11 @@ async fn start_services(
         }
     });
 
-    // mDNS registration lives as long as the process; dropping it here would
-    // immediately withdraw the advertisement.
-    std::mem::forget(mdns);
-
     Ok(Started {
         state,
         listener,
         pairing_view,
+        mdns,
     })
 }
 
