@@ -96,6 +96,24 @@ jobs:
             echo "::warning::binary exceeds the 6 MB budget in SPEC R8"
           fi
 
+  # The agent's tray/clipboard/DPAPI code is cfg-gated, but everything else (server,
+  # pause policy, keystore, QR grid) builds and is unit-tested on any host. Checking it
+  # on Linux catches a stray Windows-only item in shared code minutes before the
+  # Windows runner would, and keeps "cargo test --workspace" honest for contributors.
+  agent-linux:
+    name: windows agent / portable parts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: agent-linux
+      - run: cargo clippy -p airclip-windows --all-targets -- -D warnings
+      - run: cargo test -p airclip-windows
+
   # ------------------------------------------------------------ iOS target
   # The maintainer develops on Windows and has no Mac, so this is the only place the
   # core is compiled for a device. It catches a platform-specific dependency creeping
@@ -234,6 +252,28 @@ jobs:
       # quietly printing a password someone copied) is unrecoverable once shipped.
       - run: bash scripts/lint-no-content-logging.sh
 
+  # Licences we can ship, crates.io only, no wildcard versions (deny.toml).
+  deny:
+    name: cargo-deny (bans, licenses, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
+
+  # Reported, not gating: a RUSTSEC entry published overnight should show up here and
+  # in the run summary without turning every open PR red. Not listed in ci-ok.
+  advisories:
+    name: cargo-deny (advisories, non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
   fuzz:
     name: fuzz target builds
     runs-on: ubuntu-latest
@@ -258,7 +298,7 @@ jobs:
   ci-ok:
     name: CI passed
     if: always()
-    needs: [fmt, core, agent, ios-core, bindings, ios-app, lint-no-content-logging, fuzz]
+    needs: [fmt, core, agent, agent-linux, ios-core, bindings, ios-app, lint-no-content-logging, deny, fuzz]
     runs-on: ubuntu-latest
     steps:
       - name: Verify all jobs succeeded

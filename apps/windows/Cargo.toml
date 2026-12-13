@@ -3,6 +3,7 @@ name = "airclip-windows"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 airclip-core = { path = "../../crates/airclip-core", features = ["mdns"] }

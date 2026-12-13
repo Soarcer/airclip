@@ -5,6 +5,8 @@ members = ["crates/airclip-core", "apps/windows"]
 [workspace.package]
 edition = "2021"
 license = "MIT"
+# Shipped as an app and an xcframework, never to crates.io.
+publish = false
 repository = "https://github.com/Soarcer/airclip"
 
 [workspace.dependencies]

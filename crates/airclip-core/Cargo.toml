@@ -3,6 +3,7 @@ name = "airclip-core"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [lib]
 # staticlib is what xcodebuild bundles into AirClipCore.xcframework; lib keeps the

@@ -1,0 +1,52 @@
+# cargo-deny policy (CI job `deny`). Hard rule 1 in CLAUDE.md, "never add a dependency
+# that phones home", is a review judgement; this file catches the mechanical part:
+# licences we cannot ship, crates from outside crates.io, and duplicate majors.
+
+[graph]
+# Only the targets we ship. tray-icon's GTK stack (Linux) is in Cargo.lock but never
+# compiled, so it must not fail the policy.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "x86_64-unknown-linux-gnu",
+]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "MPL-2.0",
+    "BSL-1.0",
+]
+# egui's bundled UI fonts (Ubuntu-Light, emoji, Hack). Both licences permit shipping in
+# the binary; keep the font notices with the MSI's third-party notices.
+exceptions = [
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies have no version; they are not wildcards in any useful sense.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+# Reported by the separate, non-blocking `advisories` job: a new RUSTSEC entry should
+# not turn every open PR red overnight.
+ignore = []
