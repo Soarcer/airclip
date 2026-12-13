@@ -4,7 +4,8 @@
 
 use airclip_core::ContentType;
 use anyhow::{bail, ensure, Context, Result};
-use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use std::io::Cursor;
 
 /// Decode budget. A phone photo is ~12 MP (48 MB as RGBA); this leaves headroom while
@@ -28,7 +29,13 @@ fn limits() -> Limits {
 fn decode(bytes: &[u8], format: ImageFormat) -> Result<RgbaImage> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits());
-    Ok(reader.decode().context("decoding image")?.into_rgba8())
+    let mut decoder = reader.into_decoder().context("decoding image")?;
+    // iPhone cameras store rotation as an EXIF flag rather than rotated pixels. A DIB has
+    // no such flag, so bake it in or portrait photos paste sideways.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).context("decoding image")?;
+    img.apply_orientation(orientation);
+    Ok(img.into_rgba8())
 }
 
 /// PNG or JPEG from the wire -> `CF_DIB` bytes (BITMAPINFOHEADER, 32 bpp, bottom-up).
@@ -173,6 +180,28 @@ mod tests {
         assert!(ContentType::Jpeg.matches_body(&jpeg));
         let dib = wire_to_dib(ContentType::Jpeg, &jpeg).unwrap();
         assert_eq!(dib.len(), 40 + 8 * 8 * 4);
+    }
+
+    #[test]
+    fn exif_rotation_is_baked_into_the_dib() {
+        // 8x4 landscape pixels tagged "rotate 90° CW" (EXIF 6), as an iPhone shoots portrait.
+        let jpeg = encode(&sample(8, 4), ImageFormat::Jpeg);
+        #[rustfmt::skip]
+        let app1: &[u8] = &[
+            0xFF, 0xE1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0, 0,
+            b'M', b'M', 0x00, 0x2A, 0, 0, 0, 8, // big-endian TIFF, IFD at 8
+            0, 1,                               // one entry
+            0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, // Orientation, SHORT, 1, value 6
+            0, 0, 0, 0,                         // no next IFD
+        ];
+        let mut tagged = jpeg[..2].to_vec(); // SOI
+        tagged.extend_from_slice(app1);
+        tagged.extend_from_slice(&jpeg[2..]);
+
+        let dib = wire_to_dib(ContentType::Jpeg, &tagged).unwrap();
+        let w = i32::from_le_bytes(dib[4..8].try_into().unwrap());
+        let h = i32::from_le_bytes(dib[8..12].try_into().unwrap());
+        assert_eq!((w, h), (4, 8), "portrait after rotation");
     }
 
     #[test]
