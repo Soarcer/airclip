@@ -143,6 +143,10 @@ impl PendingPairing {
             return Err(ClientError::Protocol("nothing to confirm".into()));
         };
         send_frame(&mut self.wire, frame).await?;
+        // We just paired over this address, so it is the best first guess next time.
+        if let Ok(addr) = self.wire.get_ref().peer_addr() {
+            self.record.note_reachable(addr);
+        }
         Ok(self.record)
     }
 }
@@ -201,6 +205,7 @@ pub struct Connection {
     wire: Wire,
     session: Session,
     op_timeout: Duration,
+    peer_addr: SocketAddr,
 }
 
 impl Connection {
@@ -212,6 +217,9 @@ impl Connection {
         op_timeout: Duration,
     ) -> ClientResult<Self> {
         let stream = dial(addrs, CONNECT_TIMEOUT).await?;
+        let peer_addr = stream
+            .peer_addr()
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let mut wire = Framed::new(stream, FrameCodec);
 
         let (mut session, hello) = Session::start_phone(identity, peer, now_ms())?;
@@ -232,7 +240,13 @@ impl Connection {
             wire,
             session,
             op_timeout,
+            peer_addr,
         })
+    }
+
+    /// The address that won the dial race and completed the handshake.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
     }
 
     /// Push a clip and wait for its acknowledgement (PROTOCOL §8.1).
@@ -438,6 +452,7 @@ mod tests {
             .expect("beam");
         assert_ne!(id, [0u8; 8]);
         assert_eq!(conn.peer(), Some(pc_id().device_id()));
+        assert_eq!(conn.peer_addr(), addr);
     }
 
     #[tokio::test]

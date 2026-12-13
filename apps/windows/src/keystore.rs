@@ -275,6 +275,7 @@ mod tests {
             display_name: "iPhone".into(),
             created_at_ms: 1,
             last_seen_ms: 1,
+            last_addrs: Vec::new(),
         };
         let all = ks.upsert_pairing(a.clone()).unwrap();
         assert_eq!(all.len(), 1);

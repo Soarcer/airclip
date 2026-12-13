@@ -364,10 +364,13 @@ impl CoreHandle {
         // it (PROTOCOL §8.1), so the decision belongs next to the protocol.
         let content_type = classify(&text);
 
-        let result = self.runtime.block_on(async move {
+        let mut reached = None;
+        let result = self.runtime.block_on(async {
             let mut conn = Connection::open(identity, peer, &addrs, timeout).await?;
+            reached = Some(conn.peer_addr());
             conn.beam(content_type, text.as_bytes(), "iPhone").await
         });
+        self.note_reachable(reached);
 
         match result {
             Ok(clip_id) => BeamResult::Sent {
@@ -393,13 +396,14 @@ impl CoreHandle {
         let (identity, peer, addrs) = self.connection_params()?;
         let timeout = Duration::from_millis(timeout_ms.max(250) as u64);
 
-        let items = self
-            .runtime
-            .block_on(async move {
-                let mut conn = Connection::open(identity, peer, &addrs, timeout).await?;
-                conn.stage_list().await
-            })
-            .map_err(FfiError::from)?;
+        let mut reached = None;
+        let items = self.runtime.block_on(async {
+            let mut conn = Connection::open(identity, peer, &addrs, timeout).await?;
+            reached = Some(conn.peer_addr());
+            conn.stage_list().await
+        });
+        self.note_reachable(reached);
+        let items = items.map_err(FfiError::from)?;
 
         Ok(items
             .into_iter()
@@ -427,13 +431,14 @@ impl CoreHandle {
         let (identity, peer, addrs) = self.connection_params()?;
         let timeout = Duration::from_millis(timeout_ms.max(250) as u64);
 
-        let (_ct, body) = self
-            .runtime
-            .block_on(async move {
-                let mut conn = Connection::open(identity, peer, &addrs, timeout).await?;
-                conn.stage_item(&raw).await
-            })
-            .map_err(FfiError::from)?;
+        let mut reached = None;
+        let fetched = self.runtime.block_on(async {
+            let mut conn = Connection::open(identity, peer, &addrs, timeout).await?;
+            reached = Some(conn.peer_addr());
+            conn.stage_item(&raw).await
+        });
+        self.note_reachable(reached);
+        let (_ct, body) = fetched.map_err(FfiError::from)?;
 
         // Phase 1 is text and URLs only, so lossy conversion cannot lose real data —
         // and returning a String keeps `insertText` a one-liner in Swift.
@@ -456,10 +461,32 @@ impl CoreHandle {
                 .public_key_bytes()
                 .map_err(|e| FfiError::Internal(e.to_string()))?,
         };
-        if st.hints.is_empty() {
+        // Stored addresses first: they are what worked last time, and on a cold
+        // extension launch they are often all we have (PROTOCOL §4 fallback).
+        let mut addrs = client::resolve_hosts(&record.last_addrs);
+        for h in &st.hints {
+            if !addrs.contains(h) {
+                addrs.push(*h);
+            }
+        }
+        if addrs.is_empty() {
             return Err(FfiError::Unreachable);
         }
-        Ok((st.identity.clone(), peer, st.hints.clone()))
+        Ok((st.identity.clone(), peer, addrs))
+    }
+
+    /// Record the address that completed a handshake, persisting only when it changed.
+    fn note_reachable(&self, addr: Option<std::net::SocketAddr>) {
+        let Some(addr) = addr else { return };
+        let mut st = self.state.lock().unwrap();
+        let Some(record) = st.peers.first_mut() else {
+            return;
+        };
+        if record.note_reachable(addr) {
+            if let Ok(json) = serde_json::to_string(&st.peers) {
+                self.keystore.store_pairings(json);
+            }
+        }
     }
 }
 
@@ -627,10 +654,66 @@ mod tests {
                 display_name: "PC".into(),
                 created_at_ms: 1,
                 last_seen_ms: 1,
+                last_addrs: Vec::new(),
             });
         }
         assert!(h.is_paired());
         h.forget_peer("aa".repeat(16));
         assert!(!h.is_paired());
+    }
+
+    #[test]
+    fn reachable_address_survives_a_relaunch_and_is_dialed_first() {
+        let ks = Arc::new(MemKeystore::default());
+        struct Shared(Arc<MemKeystore>);
+        impl KeystoreDelegate for Shared {
+            fn load_identity_seed(&self) -> Option<Vec<u8>> {
+                self.0.load_identity_seed()
+            }
+            fn store_identity_seed(&self, s: Vec<u8>) {
+                self.0.store_identity_seed(s)
+            }
+            fn load_pairings(&self) -> Option<String> {
+                self.0.load_pairings()
+            }
+            fn store_pairings(&self, j: String) {
+                self.0.store_pairings(j)
+            }
+        }
+        let open = || {
+            CoreHandle::new(
+                Box::new(Shared(ks.clone())),
+                Box::new(RecordingListener::default()),
+            )
+            .unwrap()
+        };
+        let pc = IdentityKeypair::from_seed([0x0C; 32]);
+        let record = PairingRecord::new(&pc.device_id(), &pc.public_bytes(), "PC", 1);
+
+        let first = open();
+        first.state.lock().unwrap().peers.push(record);
+        assert!(
+            matches!(first.connection_params(), Err(FfiError::Unreachable)),
+            "no hints and nothing stored yet"
+        );
+        let good: std::net::SocketAddr = "192.168.1.20:49517".parse().unwrap();
+        first.note_reachable(Some(good));
+        let writes = ks.pairings.lock().unwrap().clone();
+        first.note_reachable(Some(good));
+        assert_eq!(
+            *ks.pairings.lock().unwrap(),
+            writes,
+            "an unchanged address must not rewrite the keystore"
+        );
+
+        // A fresh handle, as a newly launched extension would create, dials the stored
+        // address with no mDNS hint at all, and puts it ahead of later hints.
+        let relaunched = open();
+        let (_, _, addrs) = relaunched.connection_params().unwrap();
+        assert_eq!(addrs, vec![good]);
+        relaunched.add_peer_hint("10.0.0.7".into(), 49517);
+        relaunched.add_peer_hint("192.168.1.20".into(), 49517); // same as stored
+        let (_, _, addrs) = relaunched.connection_params().unwrap();
+        assert_eq!(addrs, vec![good, "10.0.0.7:49517".parse().unwrap()]);
     }
 }

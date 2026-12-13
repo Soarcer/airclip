@@ -36,7 +36,7 @@ Each device has a long-term identity: an X25519 static keypair `(sk_id, pk_id)` 
 
 `device_id = BLAKE3(pk_id)[0..16]` (16 bytes, hex-encoded where displayed). Human-readable device names ("Bernhard's iPhone", "SAMMAMISH-PC") travel in pairing frames and are display-only — never used for auth.
 
-A **pairing record** stores: peer `device_id`, peer `pk_id`, peer display name, created-at, last-seen. Windows: DPAPI-sealed JSON next to identity. iOS: Keychain generic password item per pairing.
+A **pairing record** stores: peer `device_id`, peer `pk_id`, peer display name, created-at, last-seen, and (phone side only) `last_addrs`: up to 4 `ip:port` literals that last completed a handshake, most recent first. Windows: DPAPI-sealed JSON next to identity. iOS: Keychain generic password item per pairing. `last_addrs` is local state, not wire format; records written before it existed load with an empty list.
 
 ## 4. Discovery (mDNS/DNS-SD)
 
@@ -52,7 +52,7 @@ The iPhone browses for `_airclip._tcp` **only when it needs a connection** (app 
 
 The iPhone matches discovered `id` TXT against its pairing records. Unknown IDs are ignored (no UI) except during pairing mode. mDNS data is unauthenticated and treated as a *hint only* — real authentication happens in the handshake (§6). A spoofed mDNS record can cause a connection attempt but cannot pass the handshake without `sk_id`.
 
-Fallback (P1, R10): stored `host:port` attempted in parallel with mDNS after 1 s.
+Fallback (P1, R10): the record's `last_addrs` (§3) are dialed in the same parallel race as mDNS hints, stored addresses first. Each process (app, intent, keyboard extension) starts with no mDNS results, so on a cold launch the stored addresses are usually what connects. The phone seeds `last_addrs` with the address pairing completed over and moves an address to the front whenever a handshake completes there. Like mDNS, a stored address is a hint only: the handshake authenticates.
 
 ## 5. Framing
 

@@ -43,7 +43,16 @@ pub struct PairingRecord {
     pub display_name: String,
     pub created_at_ms: u64,
     pub last_seen_ms: u64,
+    /// Phone side only: `ip:port` literals that last completed a handshake, newest first,
+    /// at most [`MAX_LAST_ADDRS`]. Dialed alongside mDNS hints (PROTOCOL §4) so a cold
+    /// extension launch can connect before NWBrowser has resolved anything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_addrs: Vec<String>,
 }
+
+/// Cap on [`PairingRecord::last_addrs`]: one per interface family is plenty, and the
+/// list is dialed in parallel.
+pub const MAX_LAST_ADDRS: usize = 4;
 
 impl PairingRecord {
     pub fn new(device_id: &DeviceId, pk: &PublicKeyBytes, name: &str, now_ms: u64) -> Self {
@@ -53,7 +62,21 @@ impl PairingRecord {
             display_name: name.to_owned(),
             created_at_ms: now_ms,
             last_seen_ms: now_ms,
+            last_addrs: Vec::new(),
         }
+    }
+
+    /// Move `addr` to the front of [`Self::last_addrs`]. Returns whether the list changed,
+    /// so callers only rewrite the keystore when there is something new.
+    pub fn note_reachable(&mut self, addr: std::net::SocketAddr) -> bool {
+        let s = addr.to_string();
+        if self.last_addrs.first() == Some(&s) {
+            return false;
+        }
+        self.last_addrs.retain(|a| *a != s);
+        self.last_addrs.insert(0, s);
+        self.last_addrs.truncate(MAX_LAST_ADDRS);
+        true
     }
 
     pub fn public_key_bytes(&self) -> Result<PublicKeyBytes> {
@@ -660,6 +683,44 @@ mod tests {
         let back: PairingRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(back, phone_record);
         assert_eq!(back.device_id_bytes().unwrap(), pc_identity().device_id());
+    }
+
+    #[test]
+    fn records_stored_before_last_addrs_still_load() {
+        let old = r#"{"device_id":"aa","public_key":"cGs","display_name":"PC","created_at_ms":1,"last_seen_ms":2}"#;
+        let r: PairingRecord = serde_json::from_str(old).unwrap();
+        assert!(r.last_addrs.is_empty());
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            old,
+            "an empty list is not written, so PC-side records are byte-identical"
+        );
+    }
+
+    #[test]
+    fn note_reachable_is_mru_deduped_and_capped() {
+        let mut r = PairingRecord::new(&pc_identity().device_id(), &[7; 32], "PC", NOW);
+        let a = |i: u8| -> std::net::SocketAddr { format!("10.0.0.{i}:49517").parse().unwrap() };
+        assert!(r.note_reachable(a(1)));
+        assert!(
+            !r.note_reachable(a(1)),
+            "already first: no change, no keystore write"
+        );
+        assert!(r.note_reachable(a(2)));
+        assert!(r.note_reachable(a(1)), "moves back to the front");
+        assert_eq!(r.last_addrs, vec!["10.0.0.1:49517", "10.0.0.2:49517"]);
+        for i in 3..10 {
+            r.note_reachable(a(i));
+        }
+        assert_eq!(r.last_addrs.len(), MAX_LAST_ADDRS);
+        assert_eq!(r.last_addrs[0], "10.0.0.9:49517");
+        let v6: std::net::SocketAddr = "[fe80::1]:49517".parse().unwrap();
+        r.note_reachable(v6);
+        assert_eq!(
+            crate::client::resolve_hosts(&r.last_addrs[..1]),
+            vec![v6],
+            "stored form must parse back"
+        );
     }
 
     // --- QR payload ---
