@@ -654,6 +654,17 @@ public protocol CoreHandleProtocol: AnyObject, Sendable {
     func deviceId()  -> String
     
     /**
+     * Get one clip from the PC without opening the app (PROTOCOL §8.5): its pending
+     * send if there is one, else its current clipboard. For the "Get from PC" and
+     * "Sync clipboard" intents.
+     *
+     * `max_image_bytes` caps an image before any of it is buffered: pass the full
+     * limit from the app, much less from a memory-capped extension. `timeout_ms`
+     * bounds each frame, as for image beams.
+     */
+    func fetchFromPcAwait(maxImageBytes: UInt32, timeoutMs: UInt32)  -> FetchResult
+    
+    /**
      * Fetch one staged body, for insertion at the cursor (ADR-7 — never the pasteboard).
      */
     func fetchStageItemAwait(stageId: String, timeoutMs: UInt32) throws  -> String
@@ -852,6 +863,26 @@ open func deviceId() -> String  {
         uniffiCallStatus in
     uniffi_airclip_core_fn_method_corehandle_device_id(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Get one clip from the PC without opening the app (PROTOCOL §8.5): its pending
+     * send if there is one, else its current clipboard. For the "Get from PC" and
+     * "Sync clipboard" intents.
+     *
+     * `max_image_bytes` caps an image before any of it is buffered: pass the full
+     * limit from the app, much less from a memory-capped extension. `timeout_ms`
+     * bounds each frame, as for image beams.
+     */
+open func fetchFromPcAwait(maxImageBytes: UInt32, timeoutMs: UInt32) -> FetchResult  {
+    return try!  FfiConverterTypeFetchResult_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_airclip_core_fn_method_corehandle_fetch_from_pc_await(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(maxImageBytes),
+        FfiConverterUInt32.lower(timeoutMs),uniffiCallStatus
     )
 })
 }
@@ -1347,6 +1378,139 @@ public func FfiConverterTypeCoreEvent_lower(_ value: CoreEvent) -> RustBuffer {
 
 
 /**
+ * One step of the foreground app's receive loop (PROTOCOL §8.4).
+ *
+ * Outcome of [`CoreHandle::fetch_from_pc_await`] (PROTOCOL §8.5).
+ */
+
+public enum FetchResult: Equatable, Hashable {
+    
+    /**
+     * The PC's pending send, or what is on its clipboard. Write it to the pasteboard.
+     */
+    case clip(contentType: FfiContentType, data: Data, sourceName: String
+    )
+    /**
+     * The PC's clipboard is empty or holds something AirClip cannot carry.
+     */
+    case nothing
+    case paused
+    case notPaired
+    case unreachable
+    case timedOut
+    /**
+     * An image larger than the caller's `max_image_bytes`.
+     */
+    case tooLarge(maxBytes: UInt32
+    )
+    case failed(reason: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FetchResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFetchResult: FfiConverterRustBuffer {
+    typealias SwiftType = FetchResult
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FetchResult {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .clip(contentType: try FfiConverterTypeFfiContentType.read(from: &buf), data: try FfiConverterData.read(from: &buf), sourceName: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .nothing
+        
+        case 3: return .paused
+        
+        case 4: return .notPaired
+        
+        case 5: return .unreachable
+        
+        case 6: return .timedOut
+        
+        case 7: return .tooLarge(maxBytes: try FfiConverterUInt32.read(from: &buf)
+        )
+        
+        case 8: return .failed(reason: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FetchResult, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .clip(contentType,data,sourceName):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeFfiContentType.write(contentType, into: &buf)
+            FfiConverterData.write(data, into: &buf)
+            FfiConverterString.write(sourceName, into: &buf)
+            
+        
+        case .nothing:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .paused:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .notPaired:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .unreachable:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .timedOut:
+            writeInt(&buf, Int32(6))
+        
+        
+        case let .tooLarge(maxBytes):
+            writeInt(&buf, Int32(7))
+            FfiConverterUInt32.write(maxBytes, into: &buf)
+            
+        
+        case let .failed(reason):
+            writeInt(&buf, Int32(8))
+            FfiConverterString.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFetchResult_lift(_ buf: RustBuffer) throws -> FetchResult {
+    return try FfiConverterTypeFetchResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFetchResult_lower(_ value: FetchResult) -> RustBuffer {
+    return FfiConverterTypeFetchResult.lower(value)
+}
+
+
+
+/**
  * Clipboard payload kind on the wire (PROTOCOL §8.1).
  */
 
@@ -1548,8 +1712,6 @@ public func FfiConverterTypeFfiError_lower(_ value: FfiError) -> RustBuffer {
 
 
 /**
- * One step of the foreground app's receive loop (PROTOCOL §8.4).
- *
  * Swift calls [`CoreHandle::receive_next_await`] repeatedly while the app is active and
  * reacts to each result; nothing here is an error the user must dismiss.
  */
@@ -2186,6 +2348,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_airclip_core_checksum_method_corehandle_device_id() != 18017) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_airclip_core_checksum_method_corehandle_fetch_from_pc_await() != 12961) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_airclip_core_checksum_method_corehandle_fetch_stage_item_await() != 18145) {

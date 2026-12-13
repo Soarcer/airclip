@@ -92,6 +92,7 @@ impl From<ClientError> for FfiError {
             ClientError::TimedOut => Self::TimedOut,
             ClientError::TooLarge { .. } => Self::TooLarge,
             ClientError::Rejected(r) => Self::Rejected(r),
+            ClientError::Paused => Self::Rejected(ClientError::Paused.to_string()),
             ClientError::Protocol(r) => Self::Internal(r),
         }
     }
@@ -113,6 +114,30 @@ pub enum BeamResult {
 
 /// One step of the foreground app's receive loop (PROTOCOL §8.4).
 ///
+/// Outcome of [`CoreHandle::fetch_from_pc_await`] (PROTOCOL §8.5).
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FetchResult {
+    /// The PC's pending send, or what is on its clipboard. Write it to the pasteboard.
+    Clip {
+        content_type: FfiContentType,
+        data: Vec<u8>,
+        source_name: String,
+    },
+    /// The PC's clipboard is empty or holds something AirClip cannot carry.
+    Nothing,
+    Paused,
+    NotPaired,
+    Unreachable,
+    TimedOut,
+    /// An image larger than the caller's `max_image_bytes`.
+    TooLarge {
+        max_bytes: u32,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
 /// Swift calls [`CoreHandle::receive_next_await`] repeatedly while the app is active and
 /// reacts to each result; nothing here is an error the user must dismiss.
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -476,6 +501,49 @@ impl CoreHandle {
                 ReceiveResult::Idle
             }
             Err(e) => ReceiveResult::Failed {
+                reason: e.to_string(),
+            },
+        }
+    }
+
+    /// Get one clip from the PC without opening the app (PROTOCOL §8.5): its pending
+    /// send if there is one, else its current clipboard. For the "Get from PC" and
+    /// "Sync clipboard" intents.
+    ///
+    /// `max_image_bytes` caps an image before any of it is buffered: pass the full
+    /// limit from the app, much less from a memory-capped extension. `timeout_ms`
+    /// bounds each frame, as for image beams.
+    pub fn fetch_from_pc_await(&self, max_image_bytes: u32, timeout_ms: u32) -> FetchResult {
+        let (identity, peer, addrs) = match self.connection_params() {
+            Ok(v) => v,
+            Err(FfiError::NotPaired) => return FetchResult::NotPaired,
+            Err(_) => return FetchResult::Unreachable,
+        };
+        let timeout = Duration::from_millis(timeout_ms.max(250) as u64);
+
+        let mut reached = None;
+        let result = self.runtime.block_on(async {
+            let mut conn = Connection::open(identity, peer, &addrs, timeout).await?;
+            reached = Some(conn.peer_addr());
+            conn.fetch(max_image_bytes as usize).await
+        });
+        self.note_reachable(reached);
+
+        match result {
+            Ok(Some(clip)) => FetchResult::Clip {
+                content_type: clip.content_type.into(),
+                data: clip.body,
+                source_name: clip.source_name,
+            },
+            Ok(None) => FetchResult::Nothing,
+            Err(ClientError::Paused) => FetchResult::Paused,
+            Err(ClientError::Unreachable) => {
+                self.listener.on_event(CoreEvent::PeerUnreachable);
+                FetchResult::Unreachable
+            }
+            Err(ClientError::TimedOut) => FetchResult::TimedOut,
+            Err(ClientError::TooLarge { max_bytes }) => FetchResult::TooLarge { max_bytes },
+            Err(e) => FetchResult::Failed {
                 reason: e.to_string(),
             },
         }
@@ -869,7 +937,10 @@ mod tests {
                     for a in session.on_frame(&frame, client::now_ms()) {
                         match a {
                             SessionAction::Send(f) => wire.send(f).await.unwrap(),
-                            SessionAction::Emit(SessionEvent::HoldRequested) => hold = true,
+                            // Same answer whether the phone holds or asks once.
+                            SessionAction::Emit(
+                                SessionEvent::HoldRequested | SessionEvent::ClipRequested,
+                            ) => hold = true,
                             _ => {}
                         }
                     }
@@ -928,6 +999,45 @@ mod tests {
         );
         h.stop_receiving();
         assert!(h.state.lock().unwrap().held.is_none());
+    }
+
+    #[test]
+    fn fetch_gets_one_clip_without_holding() {
+        let h = handle();
+        assert!(matches!(
+            h.fetch_from_pc_await(1 << 20, 300),
+            FetchResult::NotPaired
+        ));
+
+        let pc = IdentityKeypair::from_seed([0x0C; 32]);
+        let phone_pk = {
+            let st = h.state.lock().unwrap();
+            PeerKey {
+                device_id: st.identity.device_id(),
+                public_key: st.identity.public_bytes(),
+            }
+        };
+        let addr = spawn_pc_thread(pc.clone(), phone_pk, "from the PC clipboard");
+        h.state.lock().unwrap().peers.push(PairingRecord::new(
+            &pc.device_id(),
+            &pc.public_bytes(),
+            "PC",
+            1,
+        ));
+        h.add_peer_hint(addr.ip().to_string(), addr.port());
+
+        match h.fetch_from_pc_await(1 << 20, 3000) {
+            FetchResult::Clip {
+                content_type: FfiContentType::Text,
+                data,
+                ..
+            } => assert_eq!(data, b"from the PC clipboard"),
+            other => panic!("expected a clip, got {other:?}"),
+        }
+        assert!(
+            h.state.lock().unwrap().held.is_none(),
+            "a fetch leaves no channel behind"
+        );
     }
 
     #[test]

@@ -349,6 +349,11 @@ void uniffi_airclip_core_fn_method_corehandle_confirm_sas(uint64_t ptr, RustCall
 RustBuffer uniffi_airclip_core_fn_method_corehandle_device_id(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_FETCH_FROM_PC_AWAIT
+#define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_FETCH_FROM_PC_AWAIT
+RustBuffer uniffi_airclip_core_fn_method_corehandle_fetch_from_pc_await(uint64_t ptr, uint32_t max_image_bytes, uint32_t timeout_ms, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_FETCH_STAGE_ITEM_AWAIT
 #define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_FN_METHOD_COREHANDLE_FETCH_STAGE_ITEM_AWAIT
 RustBuffer uniffi_airclip_core_fn_method_corehandle_fetch_stage_item_await(uint64_t ptr, RustBuffer stage_id, uint32_t timeout_ms, RustCallStatus *_Nonnull out_status
@@ -698,6 +703,12 @@ uint16_t uniffi_airclip_core_checksum_method_corehandle_confirm_sas(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_DEVICE_ID
 #define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_DEVICE_ID
 uint16_t uniffi_airclip_core_checksum_method_corehandle_device_id(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_FETCH_FROM_PC_AWAIT
+#define UNIFFI_FFIDEF_UNIFFI_AIRCLIP_CORE_CHECKSUM_METHOD_COREHANDLE_FETCH_FROM_PC_AWAIT
+uint16_t uniffi_airclip_core_checksum_method_corehandle_fetch_from_pc_await(void
     
 );
 #endif

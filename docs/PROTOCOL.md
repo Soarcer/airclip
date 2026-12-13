@@ -12,7 +12,8 @@ Design priorities, in order: (1) no plaintext content on the wire, (2) no secret
 Pair (once):  QR(pk_pc, host, port, token) → TCP → PAIR_* frames → SAS confirm → stored pairing
 Session (each connection): HELLO/HELLO_ACK (ephemeral X25519) → derive keys → encrypted frames
 Traffic:      CLIP_PUSH / CLIP_BEGIN+CLIP_CHUNK (phone→pc, or pc→phone on a held connection),
-              STAGE_LIST/STAGE_GET (phone pulls pc clips), HOLD (phone opens a push channel), PING/PONG
+              STAGE_LIST/STAGE_GET (phone pulls pc clips), HOLD (phone opens a push channel),
+              CLIP_REQ (phone asks for one clip), PING/PONG
 ```
 
 ## 2. Constants
@@ -87,6 +88,7 @@ Every CBOR payload (the plaintext of handshake/pairing frames, the decrypted pla
 0x24 STAGE_GET     encrypted   phone requests one staged clip body
 0x25 STAGE_ITEM    encrypted   pc sends the clip body
 0x26 HOLD          encrypted   phone: keep this connection open as the pc's push channel (§8.4)
+0x27 CLIP_REQ      encrypted   phone: send me one clip now (§8.5)
 0x30 PING          encrypted   keepalive
 0x31 PONG          encrypted   keepalive reply
 0x3F ERROR         encrypted   error code + message, then close
@@ -279,9 +281,28 @@ Enforcement: the PC must not push on a connection without HOLD, and a phone rece
 
 PC behaviour when the user sends with no held connection: keep the latest such clip (one, in memory) for `OUTBOX_TTL` = 10 min and push it as soon as a phone sends HOLD; a newer send replaces it, and Pause or Quit clears it. A paused PC does not push.
 
+### 8.5 Clip request (phone asks, PC answers once)
+
+For the "Get from PC" and "Sync clipboard" intents, which run without the app's UI and cannot wait for a held connection.
+
+1. The phone sends `CLIP_REQ {}` on a fresh connection, after the handshake.
+2. The PC answers with exactly one of:
+   - its outbox clip (§8.4), if one is waiting and not expired, which it then clears;
+   - otherwise what is on its clipboard now: text wins over an image when both are there, as for a user send;
+   - otherwise `ERROR 7` (nothing to send). Like every ERROR, this ends the connection.
+3. A clip answer is a `CLIP_PUSH` or `CLIP_BEGIN` plus chunks, acknowledged with `CLIP_ACK` as usual.
+
+Enforcement:
+- A paused PC answers `ERROR 5`.
+- The answer may go out on a connection that is not held, but only that one clip. A further push without HOLD closes the phone's side as in §8.4.
+- `CLIP_REQ` sent to the phone, or a second `CLIP_REQ` before the first is answered, closes the connection.
+- The phone may refuse a `CLIP_BEGIN` larger than it can buffer by closing the connection. Extensions do this well below `MAX_IMAGE_CLIP`.
+
+Trust: this lets a paired phone read the PC's clipboard on demand, which STAGE_GET already allows for text. Pause blocks it.
+
 ## 9. Errors
 
-`ERROR` frame: `{1: code u16, 2: msg tstr}` then close. Codes: 1 unsupported version · 2 not paired · 3 bad token · 4 frame too large · 5 rate limited · 6 internal. Rate limit: ≥ 20 unauthenticated connection attempts/min from one address → drop for 5 min (mitigates LAN spam).
+`ERROR` frame: `{1: code u16, 2: msg tstr}` then close. Codes: 1 unsupported version · 2 not paired · 3 bad token · 4 frame too large · 5 rate limited or paused · 6 internal · 7 nothing to send (answer to CLIP_REQ, §8.5). Rate limit: ≥ 20 unauthenticated connection attempts/min from one address → drop for 5 min (mitigates LAN spam).
 
 ## 10. Security model summary
 
@@ -303,4 +324,4 @@ Explicit non-goals of the model: resisting a compromised paired device; hiding m
 | Version | Change | Compatibility |
 |---|---|---|
 | 1 | Initial protocol. | — |
-| 2 | Key schedule adds `ss_ie`; salt prefix `airclip-v2`; HELLO_ACK MAC keyed by `k_confirm` instead of `ss_static` (§6.1, §6.2). Adds HOLD (0x26) and PC-initiated sends on a held connection (§8.4); adds PNG/JPEG content types and chunked transfer, CLIP_BEGIN (0x40) / CLIP_CHUNK (0x41) (§8.3). Existing frames, CBOR keys and pairing messages unchanged. | Not wire-compatible with v1. QR, TXT and HELLO carry `v=2`; a v1 peer is rejected (HELLO gets ERROR 1). Existing pairing records stay valid: identity keys are unchanged, so no re-pairing is needed once both sides run v2. |
+| 2 | Key schedule adds `ss_ie`; salt prefix `airclip-v2`; HELLO_ACK MAC keyed by `k_confirm` instead of `ss_static` (§6.1, §6.2). Adds HOLD (0x26) and PC-initiated sends on a held connection (§8.4); adds CLIP_REQ (0x27) and ERROR 7 (§8.5); adds PNG/JPEG content types and chunked transfer, CLIP_BEGIN (0x40) / CLIP_CHUNK (0x41) (§8.3). Existing frames, CBOR keys and pairing messages unchanged. | Not wire-compatible with v1. QR, TXT and HELLO carry `v=2`; a v1 peer is rejected (HELLO gets ERROR 1). Existing pairing records stay valid: identity keys are unchanged, so no re-pairing is needed once both sides run v2. |

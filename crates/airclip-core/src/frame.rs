@@ -24,6 +24,7 @@ pub enum FrameType {
     StageGet = 0x24,
     StageItem = 0x25,
     Hold = 0x26,
+    ClipReq = 0x27,
     Ping = 0x30,
     Pong = 0x31,
     Error = 0x3F,
@@ -38,7 +39,7 @@ impl FrameType {
     }
 
     /// All types, for exhaustive tests. Update when the protocol gains a frame.
-    pub const ALL: [FrameType; 17] = [
+    pub const ALL: [FrameType; 18] = [
         FrameType::Hello,
         FrameType::HelloAck,
         FrameType::PairReq,
@@ -51,6 +52,7 @@ impl FrameType {
         FrameType::StageGet,
         FrameType::StageItem,
         FrameType::Hold,
+        FrameType::ClipReq,
         FrameType::Ping,
         FrameType::Pong,
         FrameType::Error,
@@ -76,6 +78,7 @@ impl TryFrom<u8> for FrameType {
             0x24 => StageGet,
             0x25 => StageItem,
             0x26 => Hold,
+            0x27 => ClipReq,
             0x30 => Ping,
             0x31 => Pong,
             0x3F => Error,

@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
 use crate::crypto::IdentityKeypair;
-use crate::error::Error;
+use crate::error::{Error, WireErrorCode};
 use crate::frame::{Frame, FrameCodec, FrameType};
 use crate::pairing::{PairingAction, PairingRecord, PhonePairing, QrPayload};
 use crate::session::{PeerKey, Session, SessionAction, SessionEvent, PING_INTERVAL_MS};
@@ -54,6 +54,8 @@ pub enum ClientError {
     TooLarge {
         max_bytes: u32,
     },
+    /// The PC answered ERROR 5: beaming is paused there.
+    Paused,
     Protocol(String),
 }
 
@@ -64,6 +66,7 @@ impl std::fmt::Display for ClientError {
             Self::TimedOut => write!(f, "PC did not respond in time"),
             Self::Rejected(r) => write!(f, "rejected: {r}"),
             Self::TooLarge { max_bytes } => write!(f, "clip exceeds {max_bytes} bytes"),
+            Self::Paused => write!(f, "AirClip is paused on the PC"),
             Self::Protocol(r) => write!(f, "protocol error: {r}"),
         }
     }
@@ -78,6 +81,14 @@ impl From<Error> for ClientError {
 }
 
 type ClientResult<T> = std::result::Result<T, ClientError>;
+
+fn peer_error(code: u16, msg: &str) -> ClientError {
+    if code == WireErrorCode::RateLimited as u16 {
+        ClientError::Paused
+    } else {
+        ClientError::Rejected(format!("{msg} (code {code})"))
+    }
+}
 
 /// Race candidate addresses, returning the first TCP connection to complete.
 ///
@@ -307,7 +318,7 @@ impl Connection {
                         };
                     }
                     SessionAction::Emit(SessionEvent::PeerError { code, msg }) => {
-                        return Err(ClientError::Rejected(format!("{msg} (code {code})")));
+                        return Err(peer_error(code, &msg));
                     }
                     SessionAction::Close(why) => return Err(ClientError::Rejected(why.into())),
                     _ => {}
@@ -351,7 +362,7 @@ impl Connection {
                 match action {
                     SessionAction::Emit(SessionEvent::StageList(items)) => return Ok(items),
                     SessionAction::Emit(SessionEvent::PeerError { code, msg }) => {
-                        return Err(ClientError::Rejected(format!("{msg} (code {code})")));
+                        return Err(peer_error(code, &msg));
                     }
                     SessionAction::Close(why) => return Err(ClientError::Rejected(why.into())),
                     _ => {}
@@ -385,6 +396,57 @@ impl Connection {
                     SessionAction::Close(why) => return Err(ClientError::Rejected(why.into())),
                     _ => {}
                 }
+            }
+        }
+    }
+
+    /// Ask the PC for one clip (PROTOCOL §8.5): its pending send if any, else what is on
+    /// its clipboard. `Ok(None)` means the PC had nothing. `max_image_bytes` lets a
+    /// memory-capped extension refuse a large image before any of it is buffered.
+    pub async fn fetch(&mut self, max_image_bytes: usize) -> ClientResult<Option<ReceivedClip>> {
+        self.session.limit_incoming(max_image_bytes);
+        let req = self.session.request_clip()?;
+        send_frame(&mut self.wire, req).await?;
+
+        loop {
+            // Per frame, so a slow image still completes while a stalled one times out.
+            let reply = recv_frame(&mut self.wire, self.op_timeout).await?;
+            let mut arrived = None;
+            for action in self.session.on_frame(&reply, now_ms()) {
+                match action {
+                    // CLIP_ACK, flushed before returning so the PC can report delivery.
+                    SessionAction::Send(f) => send_frame(&mut self.wire, f).await?,
+                    SessionAction::Emit(SessionEvent::ClipArrived {
+                        content_type,
+                        body,
+                        source_name,
+                        ..
+                    }) => {
+                        arrived = Some(ReceivedClip {
+                            content_type,
+                            body,
+                            source_name,
+                        })
+                    }
+                    SessionAction::Emit(SessionEvent::PeerError { code, .. })
+                        if code == WireErrorCode::NothingToSend as u16 =>
+                    {
+                        return Ok(None);
+                    }
+                    SessionAction::Emit(SessionEvent::PeerError { code, msg }) => {
+                        return Err(peer_error(code, &msg));
+                    }
+                    SessionAction::Close(why) if why == crate::session::REFUSED_OVER_LIMIT => {
+                        return Err(ClientError::TooLarge {
+                            max_bytes: max_image_bytes as u32,
+                        });
+                    }
+                    SessionAction::Close(why) => return Err(ClientError::Rejected(why.into())),
+                    _ => {}
+                }
+            }
+            if arrived.is_some() {
+                return Ok(arrived);
             }
         }
     }
@@ -480,7 +542,7 @@ impl HeldConnection {
                         })
                     }
                     SessionAction::Emit(SessionEvent::PeerError { code, msg }) => {
-                        return Err(ClientError::Rejected(format!("{msg} (code {code})")));
+                        return Err(peer_error(code, &msg));
                     }
                     SessionAction::Close(why) => return Err(ClientError::Rejected(why.into())),
                     _ => {}
@@ -981,5 +1043,111 @@ mod tests {
         };
         assert_eq!(err, ClientError::TimedOut);
         assert!(*pings.borrow() > 0, "it pinged before giving up");
+    }
+
+    // ---- fetch (PROTOCOL §8.5) ----
+
+    /// A PC that answers one CLIP_REQ with `answer` (or ERROR 7 when `None`).
+    async fn spawn_answering_pc(
+        answer: Option<(ContentType, Vec<u8>)>,
+        paused: bool,
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<bool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (acked_tx, acked_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut wire = Framed::new(stream, FrameCodec);
+            let mut session = Session::new_pc(pc_id(), vec![peer_of(&phone_id())], now_ms());
+            session.set_paused(paused);
+            let mut acked_tx = Some(acked_tx);
+            while let Some(Ok(frame)) = wire.next().await {
+                let mut asked = false;
+                for action in session.on_frame(&frame, now_ms()) {
+                    match action {
+                        SessionAction::Send(f) => wire.send(f).await.unwrap(),
+                        SessionAction::Emit(SessionEvent::ClipRequested) => asked = true,
+                        SessionAction::Emit(SessionEvent::ClipAcked { status: 0, .. }) => {
+                            if let Some(tx) = acked_tx.take() {
+                                let _ = tx.send(true);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !asked {
+                    continue;
+                }
+                match &answer {
+                    None => {
+                        let f = session.reply_nothing().unwrap();
+                        wire.send(f).await.unwrap();
+                        return;
+                    }
+                    Some((ct, body)) if ct.is_image() => {
+                        let (begin, mut out) =
+                            session.begin_clip(*ct, body, "Desk PC", now_ms()).unwrap();
+                        wire.send(begin).await.unwrap();
+                        while let Some(f) = session.next_chunk(&mut out, body).unwrap() {
+                            wire.send(f).await.unwrap();
+                        }
+                    }
+                    Some((ct, body)) => {
+                        let (f, _) = session.push_clip(*ct, body, "Desk PC", now_ms()).unwrap();
+                        wire.send(f).await.unwrap();
+                    }
+                }
+            }
+        });
+        (addr, acked_rx)
+    }
+
+    async fn open_to(addr: SocketAddr) -> Connection {
+        Connection::open(phone_id(), peer_of(&pc_id()), &[addr], DEFAULT_OP_TIMEOUT)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_returns_the_pcs_text_and_acknowledges_it() {
+        let (addr, acked) =
+            spawn_answering_pc(Some((ContentType::Text, b"on the PC".to_vec())), false).await;
+        let mut conn = open_to(addr).await;
+        let clip = conn.fetch(crate::MAX_IMAGE_CLIP).await.unwrap().unwrap();
+        assert_eq!(clip.content_type, ContentType::Text);
+        assert_eq!(clip.body, b"on the PC");
+        assert_eq!(clip.source_name, "Desk PC");
+        assert!(acked.await.unwrap(), "PC heard the ACK");
+    }
+
+    #[tokio::test]
+    async fn fetch_returns_a_chunked_image() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(crate::CLIP_CHUNK_LEN * 2 + 5, 7);
+        let (addr, _) = spawn_answering_pc(Some((ContentType::Png, png.clone())), false).await;
+        let mut conn = open_to(addr).await;
+        let clip = conn.fetch(crate::MAX_IMAGE_CLIP).await.unwrap().unwrap();
+        assert_eq!(clip.content_type, ContentType::Png);
+        assert_eq!(clip.body, png);
+    }
+
+    #[tokio::test]
+    async fn fetch_reports_nothing_paused_and_over_limit() {
+        let (addr, _) = spawn_answering_pc(None, false).await;
+        assert_eq!(open_to(addr).await.fetch(1 << 20).await, Ok(None));
+
+        let (addr, _) = spawn_answering_pc(Some((ContentType::Text, b"x".to_vec())), true).await;
+        assert_eq!(
+            open_to(addr).await.fetch(1 << 20).await,
+            Err(ClientError::Paused)
+        );
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(300_000, 1);
+        let (addr, _) = spawn_answering_pc(Some((ContentType::Png, png)), false).await;
+        assert_eq!(
+            open_to(addr).await.fetch(100_000).await,
+            Err(ClientError::TooLarge { max_bytes: 100_000 })
+        );
     }
 }

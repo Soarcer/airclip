@@ -430,3 +430,73 @@ async fn max_size_clip_round_trips() {
         other => panic!("unexpected: {other:?}"),
     }
 }
+
+/// PROTOCOL §8.5: the phone asks once and the PC answers with a chunked image, over
+/// the codec, without HOLD; a second ask on the same connection gets ERROR 7.
+#[tokio::test]
+async fn clip_request_is_answered_with_an_image_then_nothing() {
+    let phone_id = IdentityKeypair::from_seed([0x0B; 32]);
+    let pc_id = IdentityKeypair::from_seed([0x0D; 32]);
+    let (mut phone_w, mut pc_w) = wire_pair();
+    let (mut phone, mut pc) = handshake_over_wire(
+        &phone_id,
+        &pc_id,
+        peer_key(&pc_id),
+        peer_key(&phone_id),
+        &mut phone_w,
+        &mut pc_w,
+        NOW,
+    )
+    .await;
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(airclip_core::CLIP_CHUNK_LEN * 3 + 1, 0x5A);
+
+    send(&mut phone_w, phone.request_clip().unwrap()).await;
+    let got = recv(&mut pc_w).await;
+    assert_eq!(got.ty, FrameType::ClipReq);
+    assert!(matches!(
+        pc.on_frame(&got, NOW).as_slice(),
+        [SessionAction::Emit(SessionEvent::ClipRequested)]
+    ));
+    let (begin, mut out) = pc.begin_clip(ContentType::Png, &png, "PC", NOW).unwrap();
+    send(&mut pc_w, begin).await;
+    while let Some(f) = pc.next_chunk(&mut out, &png).unwrap() {
+        send(&mut pc_w, f).await;
+    }
+
+    let mut arrived = None;
+    while arrived.is_none() {
+        let f = recv(&mut phone_w).await;
+        for a in phone.on_frame(&f, NOW) {
+            match a {
+                SessionAction::Emit(SessionEvent::ClipArrived { body, .. }) => arrived = Some(body),
+                SessionAction::Send(ack) => send(&mut phone_w, ack).await,
+                SessionAction::Close(why) => panic!("closed: {why}"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(arrived.unwrap(), png);
+    let ack = recv(&mut pc_w).await;
+    assert!(matches!(
+        pc.on_frame(&ack, NOW).as_slice(),
+        [SessionAction::Emit(SessionEvent::ClipAcked {
+            status: 0,
+            ..
+        })]
+    ));
+
+    send(&mut phone_w, phone.request_clip().unwrap()).await;
+    let got = recv(&mut pc_w).await;
+    pc.on_frame(&got, NOW);
+    send(&mut pc_w, pc.reply_nothing().unwrap()).await;
+    let got = recv(&mut phone_w).await;
+    assert!(matches!(
+        phone.on_frame(&got, NOW).as_slice(),
+        [
+            SessionAction::Emit(SessionEvent::PeerError { code: 7, .. }),
+            SessionAction::Close(_)
+        ]
+    ));
+}

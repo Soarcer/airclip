@@ -10,6 +10,8 @@ pub enum WireErrorCode {
     FrameTooLarge = 4,
     RateLimited = 5,
     Internal = 6,
+    /// Answer to CLIP_REQ when the PC has nothing to give (PROTOCOL §8.5).
+    NothingToSend = 7,
 }
 
 #[derive(Debug, Error)]

@@ -687,6 +687,8 @@ fn handle_event(
         }
         // Intercepted in `session_loop`, which owns the push channel.
         SessionEvent::HoldRequested => Ok(None),
+        // Answered properly in the next change; until then the PC has nothing to give.
+        SessionEvent::ClipRequested => Ok(Some(session.reply_nothing()?)),
         // Also intercepted in `session_loop`, which knows what was pushed.
         SessionEvent::ClipAcked { .. } => Ok(None),
         SessionEvent::StageList(_) | SessionEvent::StageItem { .. } => Ok(None), // phone-role events

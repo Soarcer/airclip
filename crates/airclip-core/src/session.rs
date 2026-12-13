@@ -86,6 +86,9 @@ pub enum SessionEvent {
     /// PC role: the phone sent HOLD (PROTOCOL §8.4). This connection now accepts
     /// PC-initiated pushes; nothing else from the phone is expected on it but PING.
     HoldRequested,
+    /// PC role: the phone asked for one clip (PROTOCOL §8.5). Answer with exactly one
+    /// [`Session::push_clip`] / [`Session::begin_clip`], or [`Session::reply_nothing`].
+    ClipRequested,
     /// Phone role: the staged list arrived.
     StageList(Vec<StageMeta>),
     /// Phone role: a staged body arrived.
@@ -134,9 +137,18 @@ pub struct Session {
     paused: bool,
     /// HOLD was sent (phone) or received (PC): the only state in which the PC may push.
     held: bool,
+    /// CLIP_REQ sent (phone) or received (PC) and not yet answered: the PC owes exactly
+    /// one clip, which may go out on an unheld connection.
+    asked: bool,
     /// A chunked clip being received (PROTOCOL §8.3). One at a time per connection.
     incoming: Option<IncomingClip>,
+    /// Receiver-side cap on a chunked clip, at most MAX_IMAGE_CLIP. Lowered by callers
+    /// in memory-capped iOS extensions so a 16 MiB image is refused before allocation.
+    max_incoming: usize,
 }
+
+/// Close reason when a CLIP_BEGIN exceeds [`Session::limit_incoming`].
+pub const REFUSED_OVER_LIMIT: &str = "clip larger than this receiver accepts";
 
 struct IncomingClip {
     clip_id: [u8; 8],
@@ -205,7 +217,9 @@ impl Session {
             last_activity_ms: now_ms,
             paused: false,
             held: false,
+            asked: false,
             incoming: None,
+            max_incoming: crate::MAX_IMAGE_CLIP,
         };
         Ok((me, Frame::new(FrameType::Hello, payload)))
     }
@@ -224,7 +238,9 @@ impl Session {
             last_activity_ms: now_ms,
             paused: false,
             held: false,
+            asked: false,
             incoming: None,
+            max_incoming: crate::MAX_IMAGE_CLIP,
         }
     }
 
@@ -242,6 +258,11 @@ impl Session {
 
     pub fn is_closed(&self) -> bool {
         self.state == State::Closed
+    }
+
+    /// Refuse chunked clips larger than `max` bytes (closing with [`REFUSED_OVER_LIMIT`]).
+    pub fn limit_incoming(&mut self, max: usize) {
+        self.max_incoming = max.min(crate::MAX_IMAGE_CLIP);
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -450,6 +471,7 @@ impl Session {
             FrameType::StageGet => self.on_stage_get(&plain),
             FrameType::StageItem => self.on_stage_item(&plain),
             FrameType::Hold => self.on_hold(),
+            FrameType::ClipReq => self.on_clip_req(),
             FrameType::ClipBegin => self.on_clip_begin(&plain),
             FrameType::ClipChunk => self.on_clip_chunk(&plain),
             FrameType::Ping => match self.seal_frame(FrameType::Pong, &[]) {
@@ -498,7 +520,7 @@ impl Session {
         }
         // PROTOCOL §8.4: the PC pushes only on a connection the phone opened with HOLD.
         // Anywhere else the phone is mid-request and is not listening for clips.
-        if self.role == Role::Phone && !self.held {
+        if self.role == Role::Phone && !self.held && !self.asked {
             return Some(self.fail("clip pushed on a connection that was not held"));
         }
         None
@@ -514,6 +536,10 @@ impl Session {
     ) -> Vec<SessionAction> {
         if !content_type.matches_body(&body) {
             return self.fail("clip body does not match its content type");
+        }
+        if self.role == Role::Phone {
+            // A held connection keeps accepting; a request is answered once.
+            self.asked = false;
         }
         let ack = MapBuilder::new()
             .bytes(key::ACK_CLIP_ID, &clip_id)
@@ -573,6 +599,9 @@ impl Session {
         }
         if total > content_type.max_len() {
             return self.wire_error(WireErrorCode::FrameTooLarge, "clip exceeds MAX_IMAGE_CLIP");
+        }
+        if total > self.max_incoming {
+            return self.fail(REFUSED_OVER_LIMIT);
         }
         self.incoming = Some(IncomingClip {
             clip_id,
@@ -635,6 +664,20 @@ impl Session {
         }
         self.held = true;
         vec![SessionAction::Emit(SessionEvent::HoldRequested)]
+    }
+
+    fn on_clip_req(&mut self) -> Vec<SessionAction> {
+        if self.role != Role::Pc {
+            return self.fail("CLIP_REQ sent to the phone");
+        }
+        if self.asked {
+            return self.fail("CLIP_REQ while one is outstanding");
+        }
+        if self.paused {
+            return self.wire_error(WireErrorCode::RateLimited, "beaming paused");
+        }
+        self.asked = true;
+        vec![SessionAction::Emit(SessionEvent::ClipRequested)]
     }
 
     fn on_clip_ack(&mut self, plain: &[u8]) -> Vec<SessionAction> {
@@ -788,17 +831,58 @@ impl Session {
             .u64(key::CREATED_AT, now_ms)
             .text(key::SOURCE_NAME, source_name)
             .to_vec()?;
-        self.seal_frame(FrameType::ClipPush, &payload)
+        let frame = self.seal_frame(FrameType::ClipPush, &payload)?;
+        self.settle_request();
+        Ok(frame)
     }
 
-    /// PROTOCOL §8.4: the PC may only push on a connection the phone opened with HOLD.
+    /// PROTOCOL §8.4/§8.5: the PC pushes only on a held connection, or once in answer
+    /// to CLIP_REQ.
     fn check_may_push(&self) -> Result<()> {
-        if self.role == Role::Pc && !self.held {
+        if self.role == Role::Pc && !self.held && !self.asked {
             return Err(Error::InvalidClip(
                 "PC push on a connection that is not held",
             ));
         }
         Ok(())
+    }
+
+    /// The answer to CLIP_REQ has gone out; the PC owes nothing more.
+    fn settle_request(&mut self) {
+        if self.role == Role::Pc {
+            self.asked = false;
+        }
+    }
+
+    /// Phone role: ask the PC for one clip (PROTOCOL §8.5). The answer is a CLIP_PUSH,
+    /// a CLIP_BEGIN plus chunks, or ERROR 7 when the PC has nothing.
+    pub fn request_clip(&mut self) -> Result<Frame> {
+        if self.role != Role::Phone {
+            return Err(Error::InvalidClip("only the phone sends CLIP_REQ"));
+        }
+        if self.asked {
+            return Err(Error::InvalidClip("a CLIP_REQ is already outstanding"));
+        }
+        let payload = MapBuilder::new().to_vec()?;
+        let frame = self.seal_frame(FrameType::ClipReq, &payload)?;
+        self.asked = true;
+        Ok(frame)
+    }
+
+    /// PC role: answer CLIP_REQ with "nothing to send" (ERROR 7). Terminal, like every
+    /// ERROR; the caller sends the frame and closes.
+    pub fn reply_nothing(&mut self) -> Result<Frame> {
+        if self.role != Role::Pc || !self.asked {
+            return Err(Error::InvalidClip("no CLIP_REQ to answer"));
+        }
+        let payload = MapBuilder::new()
+            .u64(key::ERR_CODE, WireErrorCode::NothingToSend as u64)
+            .text(key::ERR_MSG, "nothing to send")
+            .to_vec()?;
+        let frame = self.seal_frame(FrameType::Error, &payload)?;
+        self.asked = false;
+        self.state = State::Closed;
+        Ok(frame)
     }
 
     /// Start a chunked image clip (PROTOCOL §8.3). Follow with [`Self::next_chunk`]
@@ -848,6 +932,9 @@ impl Session {
             .text(key::SOURCE_NAME, source_name)
             .to_vec()?;
         let frame = self.seal_frame(FrameType::ClipBegin, &payload)?;
+        // The chunks that follow belong to this answer; check_may_push is not
+        // consulted again for them.
+        self.settle_request();
         Ok((
             frame,
             OutgoingClip {
@@ -1785,5 +1872,122 @@ mod tests {
         assert!(
             matches!(acts.as_slice(), [SessionAction::Send(f), SessionAction::Close("beaming paused")] if f.ty == FrameType::Error)
         );
+    }
+
+    // ---- CLIP_REQ (PROTOCOL §8.5) ----
+
+    /// Phone asks; returns the PC after it has seen the request.
+    fn asked_pair() -> (Session, Session) {
+        let (mut phone, mut pc) = handshake();
+        let req = phone.request_clip().unwrap();
+        assert!(matches!(
+            pc.on_frame(&req, NOW).as_slice(),
+            [SessionAction::Emit(SessionEvent::ClipRequested)]
+        ));
+        (phone, pc)
+    }
+
+    #[test]
+    fn clip_req_is_answered_once_with_text() {
+        let (mut phone, mut pc) = asked_pair();
+        let (push, clip_id) = pc
+            .push_clip(ContentType::Text, b"from the PC", "PC", NOW)
+            .unwrap();
+        let ack = match phone.on_frame(&push, NOW).as_slice() {
+            [SessionAction::Emit(SessionEvent::ClipArrived { body, .. }), SessionAction::Send(a)] =>
+            {
+                assert_eq!(body, b"from the PC");
+                a.clone()
+            }
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(matches!(
+            pc.on_frame(&ack, NOW).as_slice(),
+            [SessionAction::Emit(SessionEvent::ClipAcked { clip_id: id, .. })] if *id == clip_id
+        ));
+
+        // The answer is spent on both ends: the PC may not push again, and a second
+        // push forced through anyway closes the phone's side.
+        assert!(pc.push_clip(ContentType::Text, b"more", "PC", NOW).is_err());
+        pc.asked = true;
+        let (extra, _) = pc.push_clip(ContentType::Text, b"more", "PC", NOW).unwrap();
+        assert!(matches!(
+            phone.on_frame(&extra, NOW).as_slice(),
+            [SessionAction::Close(_)]
+        ));
+    }
+
+    #[test]
+    fn clip_req_can_be_answered_with_a_chunked_image() {
+        let (mut phone, mut pc) = asked_pair();
+        let png = fake_png(CLIP_CHUNK_LEN + 99);
+        let (frames, _) = chunked(&mut pc, ContentType::Png, &png);
+        assert!(frames.len() > 2, "more than one chunk");
+        match deliver(&mut phone, &frames).as_slice() {
+            [SessionAction::Emit(SessionEvent::ClipArrived {
+                content_type: ContentType::Png,
+                body,
+                ..
+            }), SessionAction::Send(_)] => assert_eq!(body, &png),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(pc.push_clip(ContentType::Text, b"x", "PC", NOW).is_err());
+    }
+
+    #[test]
+    fn clip_req_nothing_is_error_7_and_ends_the_session() {
+        let (mut phone, mut pc) = asked_pair();
+        let nothing = pc.reply_nothing().unwrap();
+        assert!(pc.is_closed());
+        match phone.on_frame(&nothing, NOW).as_slice() {
+            [SessionAction::Emit(SessionEvent::PeerError { code, .. }), SessionAction::Close(_)] => {
+                assert_eq!(*code, WireErrorCode::NothingToSend as u16)
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clip_req_roles_and_duplicates() {
+        let (mut phone, mut pc) = handshake();
+        assert!(pc.request_clip().is_err(), "only the phone asks");
+        assert!(pc.reply_nothing().is_err(), "nothing was asked");
+
+        let first = phone.request_clip().unwrap();
+        assert!(phone.request_clip().is_err(), "one request at a time");
+        pc.on_frame(&first, NOW);
+        phone.asked = false; // a confused phone asking again
+        let second = phone.request_clip().unwrap();
+        assert!(matches!(
+            pc.on_frame(&second, NOW).as_slice(),
+            [SessionAction::Close(_)]
+        ));
+
+        // A CLIP_REQ arriving at the phone closes it.
+        let (mut phone, mut pc) = handshake();
+        pc.role = Role::Phone;
+        let bogus = pc.request_clip().unwrap();
+        assert!(matches!(
+            phone.on_frame(&bogus, NOW).as_slice(),
+            [SessionAction::Close(_)]
+        ));
+    }
+
+    #[test]
+    fn paused_pc_answers_clip_req_with_error_5() {
+        let (mut phone, mut pc) = handshake();
+        pc.set_paused(true);
+        let req = phone.request_clip().unwrap();
+        let err = match pc.on_frame(&req, NOW).as_slice() {
+            [SessionAction::Send(f), SessionAction::Close(_)] => f.clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(matches!(
+            phone.on_frame(&err, NOW).as_slice(),
+            [
+                SessionAction::Emit(SessionEvent::PeerError { code: 5, .. }),
+                SessionAction::Close(_)
+            ]
+        ));
     }
 }
