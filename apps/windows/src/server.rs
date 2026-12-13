@@ -75,7 +75,14 @@ pub enum AgentEvent {
     SendFailed {
         reason: String,
     },
+    /// The phone asked for a clip (PROTOCOL §8.5) and acknowledged what it got.
+    PhoneFetched {
+        content_type: ContentType,
+    },
 }
+
+/// Reads what "Get from PC" returns when nothing is queued (PROTOCOL §8.5). Blocking.
+pub type ClipboardSource = Arc<dyn Fn() -> Option<(ContentType, Vec<u8>)> + Send + Sync>;
 
 /// A clip the user asked to send to the phone. The body is shared, not copied, when
 /// more than one phone is listening.
@@ -138,6 +145,10 @@ pub struct AgentState {
     next_holder_id: Arc<AtomicU64>,
     /// The latest send made while no phone was listening.
     outbox: Arc<Mutex<Option<OutboundClip>>>,
+    /// Live clipboard reader installed by the Windows shell. When absent (tests, other
+    /// hosts) the newest staged clip answers instead; when present it is authoritative,
+    /// so an empty clipboard never falls back to an older copy.
+    clipboard_source: Arc<Mutex<Option<ClipboardSource>>>,
 }
 
 /// Tray tooltip sink that silently does nothing before the shell exists.
@@ -185,6 +196,7 @@ impl AgentState {
             holders: Arc::new(Mutex::new(Vec::new())),
             next_holder_id: Arc::new(AtomicU64::new(1)),
             outbox: Arc::new(Mutex::new(None)),
+            clipboard_source: Arc::new(Mutex::new(None)),
             rate: Arc::new(Mutex::new(RateLimiter::default())),
         }
     }
@@ -260,15 +272,70 @@ impl AgentState {
     fn register_holder(&self) -> (u64, mpsc::UnboundedReceiver<OutboundClip>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let id = self.next_holder_id.fetch_add(1, Ordering::Relaxed);
-        if let Some(clip) = self.outbox.lock().unwrap().take() {
-            if now_ms().saturating_sub(clip.queued_ms) <= OUTBOX_TTL_MS && !self.is_paused() {
-                let _ = tx.send(clip);
-            } else {
-                tracing::debug!("outbox clip expired before a phone connected");
-            }
+        if let Some(clip) = self.take_outbox() {
+            let _ = tx.send(clip);
         }
         self.holders.lock().unwrap().push(Holder { id, tx });
         (id, rx)
+    }
+
+    /// The outbox clip, if it is still fresh and the agent is not paused. Consumed.
+    fn take_outbox(&self) -> Option<OutboundClip> {
+        let clip = self.outbox.lock().unwrap().take()?;
+        if now_ms().saturating_sub(clip.queued_ms) <= OUTBOX_TTL_MS && !self.is_paused() {
+            Some(clip)
+        } else {
+            tracing::debug!("outbox clip expired before a phone connected");
+            None
+        }
+    }
+
+    /// Where "Get from PC" reads when nothing is queued. The Windows shell installs a
+    /// live clipboard reader; without one the newest staged clip answers.
+    pub fn set_clipboard_source(&self, source: ClipboardSource) {
+        *self.clipboard_source.lock().unwrap() = Some(source);
+    }
+
+    /// PROTOCOL §8.5: the outbox first, else the clipboard now. `None` is ERROR 7.
+    async fn answer_request(&self) -> Option<OutboundClip> {
+        if self.is_paused() {
+            return None;
+        }
+        if let Some(clip) = self.take_outbox() {
+            return Some(clip);
+        }
+        let source = self.clipboard_source.lock().unwrap().clone();
+        let stage = self.stage.clone();
+        // Clipboard access blocks (retries, PNG encoding); keep it off the reactor.
+        let read = tokio::task::spawn_blocking(move || match source {
+            Some(read) => read(),
+            None => {
+                let ring = stage.lock().unwrap();
+                ring.newest().map(|c| (c.content_type, c.body.clone()))
+            }
+        })
+        .await
+        .ok()
+        .flatten()?;
+        let (content_type, body) = read;
+        if body.is_empty()
+            || body.len() > content_type.max_len()
+            || !content_type.matches_body(&body)
+        {
+            tracing::debug!(bytes = body.len(), ?content_type, "clipboard not sendable");
+            return None;
+        }
+        tracing::info!(
+            bytes = body.len(),
+            ?content_type,
+            hash = %short_hash(&body),
+            "answering phone's clip request"
+        );
+        Some(OutboundClip {
+            content_type,
+            body: Arc::new(body),
+            queued_ms: now_ms(),
+        })
     }
 
     fn unregister_holder(&self, id: u64) {
@@ -513,6 +580,8 @@ async fn session_loop(
     let mut outbound: Option<mpsc::UnboundedReceiver<OutboundClip>> = None;
     // Pushes awaiting CLIP_ACK, so the toast can say what arrived.
     let mut unacked: HashMap<[u8; 8], ContentType> = HashMap::new();
+    // Clips sent in answer to CLIP_REQ, so the ACK is reported as a fetch.
+    let mut fetched: Option<[u8; 8]> = None;
     let mut pending = Some(first);
 
     loop {
@@ -530,12 +599,24 @@ async fn session_loop(
                         tracing::info!(%device_id, "phone is listening for sends");
                         state.emit(AgentEvent::PhoneListening { device_id });
                     }
+                    SessionAction::Emit(SessionEvent::ClipRequested) => {
+                        let Some(clip) = state.answer_request().await else {
+                            wire.send(session.reply_nothing()?).await?;
+                            return Ok(());
+                        };
+                        let clip_id =
+                            push_clip(wire, &mut session, &clip, &state.display_name).await?;
+                        unacked.insert(clip_id, clip.content_type);
+                        fetched = Some(clip_id);
+                    }
                     SessionAction::Emit(SessionEvent::ClipAcked { clip_id, status }) => {
                         let Some(content_type) = unacked.remove(&clip_id) else {
                             tracing::debug!("CLIP_ACK for a clip we did not push");
                             continue;
                         };
-                        if status == 0 {
+                        if status == 0 && fetched == Some(clip_id) {
+                            state.emit(AgentEvent::PhoneFetched { content_type });
+                        } else if status == 0 {
                             state.emit(AgentEvent::DeliveredToPhone { content_type });
                         } else {
                             state.emit(AgentEvent::SendFailed {
@@ -687,8 +768,8 @@ fn handle_event(
         }
         // Intercepted in `session_loop`, which owns the push channel.
         SessionEvent::HoldRequested => Ok(None),
-        // Answered properly in the next change; until then the PC has nothing to give.
-        SessionEvent::ClipRequested => Ok(Some(session.reply_nothing()?)),
+        // Intercepted in `session_loop`: answering may push several frames.
+        SessionEvent::ClipRequested => Ok(None),
         // Also intercepted in `session_loop`, which knows what was pushed.
         SessionEvent::ClipAcked { .. } => Ok(None),
         SessionEvent::StageList(_) | SessionEvent::StageItem { .. } => Ok(None), // phone-role events
@@ -1047,5 +1128,113 @@ mod tests {
         })
         .await;
         assert!(!state.has_listening_phone());
+    }
+
+    // ---- Get from PC (PROTOCOL §8.5) ----
+
+    async fn serving(state: &AgentState) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, state.clone()));
+        addr
+    }
+
+    async fn fetch_once(
+        phone: &IdentityKeypair,
+        state: &AgentState,
+        addr: SocketAddr,
+    ) -> Result<Option<airclip_core::client::ReceivedClip>, airclip_core::client::ClientError> {
+        use airclip_core::client::{Connection, DEFAULT_OP_TIMEOUT};
+        let mut conn = Connection::open(
+            phone.clone(),
+            peer_of(&state.identity),
+            &[addr],
+            DEFAULT_OP_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        conn.fetch(airclip_core::MAX_IMAGE_CLIP).await
+    }
+
+    #[tokio::test]
+    async fn fetch_prefers_the_outbox_then_the_live_clipboard() {
+        let phone = IdentityKeypair::generate().unwrap();
+        let (state, mut events) = agent_for(&phone);
+        let png = fake_png(airclip_core::CLIP_CHUNK_LEN + 3);
+        let live = png.clone();
+        state.set_clipboard_source(Arc::new(move || Some((ContentType::Png, live.clone()))));
+        let addr = serving(&state).await;
+
+        // A queued send wins over the clipboard, and is consumed.
+        state.send_to_phone(ContentType::Text, b"queued".to_vec());
+        let got = fetch_once(&phone, &state, addr).await.unwrap().unwrap();
+        assert_eq!(got.body, b"queued");
+        assert_eq!(got.source_name, "Desk PC");
+        next_event(&mut events, |e| {
+            matches!(
+                e,
+                AgentEvent::PhoneFetched {
+                    content_type: ContentType::Text
+                }
+            )
+        })
+        .await;
+        assert!(state.outbox.lock().unwrap().is_none());
+
+        // Then the clipboard as it is now, image included.
+        let got = fetch_once(&phone, &state, addr).await.unwrap().unwrap();
+        assert_eq!(got.content_type, ContentType::Png);
+        assert_eq!(got.body, png);
+        next_event(&mut events, |e| {
+            matches!(
+                e,
+                AgentEvent::PhoneFetched {
+                    content_type: ContentType::Png
+                }
+            )
+        })
+        .await;
+        assert!(
+            !state.has_listening_phone(),
+            "a fetch is not a held connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_falls_back_to_the_stage_only_without_a_live_source() {
+        let phone = IdentityKeypair::generate().unwrap();
+        let (state, _events) = agent_for(&phone);
+        let addr = serving(&state).await;
+
+        assert_eq!(
+            fetch_once(&phone, &state, addr).await,
+            Ok(None),
+            "empty stage"
+        );
+        state.stage_local_clip(ContentType::Text, b"staged".to_vec(), NOW);
+        let got = fetch_once(&phone, &state, addr).await.unwrap().unwrap();
+        assert_eq!(got.body, b"staged");
+
+        // A live source is authoritative: an empty clipboard does not fall back to
+        // an older staged copy.
+        state.set_clipboard_source(Arc::new(|| None));
+        assert_eq!(fetch_once(&phone, &state, addr).await, Ok(None));
+
+        // Neither does content the phone would reject.
+        state.set_clipboard_source(Arc::new(|| Some((ContentType::Png, b"not png".to_vec()))));
+        assert_eq!(fetch_once(&phone, &state, addr).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn paused_agent_refuses_a_fetch() {
+        let phone = IdentityKeypair::generate().unwrap();
+        let (state, _events) = agent_for(&phone);
+        state.set_clipboard_source(Arc::new(|| Some((ContentType::Text, b"secret".to_vec()))));
+        let addr = serving(&state).await;
+        state.set_paused(true);
+        assert_eq!(
+            fetch_once(&phone, &state, addr).await,
+            Err(airclip_core::client::ClientError::Paused)
+        );
     }
 }

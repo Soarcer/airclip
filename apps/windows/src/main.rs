@@ -270,6 +270,16 @@ async fn start_services(
         *pairing_view.lock().unwrap() = pairing_window::PairingView::ShowQr { url };
     }
 
+    // "Get from PC" reads the live clipboard (PROTOCOL §8.5).
+    #[cfg(windows)]
+    state.set_clipboard_source(Arc::new(|| match clipboard::read_for_send() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::debug!(error = %e, "clipboard read for a fetch failed");
+            None
+        }
+    }));
+
     // Clipboard watcher → stage ring (SPEC R5).
     #[cfg(windows)]
     {
@@ -432,27 +442,24 @@ fn handle_agent_event(event: AgentEvent, guard: &clipboard::OwnWriteGuard) {
             tracing::warn!(%reason, "send to phone failed");
             notify("Couldn't send to iPhone", &reason);
         }
+        // Shown so a pull the user did not make is noticed (PROTOCOL §8.5 trust note).
+        AgentEvent::PhoneFetched { content_type } => {
+            tracing::info!(?content_type, "phone fetched the clipboard");
+            notify("Your iPhone took the clipboard", "Paste it on the iPhone.");
+        }
     }
 }
 
 /// Tray menu / hotkey: send whatever is on the clipboard (PROTOCOL §8.4).
-///
-/// Text wins when both are present: Office and browsers put a bitmap next to copied
-/// text, and the text is what the user meant.
 fn send_clipboard_to_phone(state: &AgentState) {
     #[cfg(windows)]
-    let clip: Option<(ContentType, Vec<u8>)> = match clipboard::get_text() {
-        Ok(Some(text)) if !text.is_empty() => {
-            Some((ContentType::classify(&text), text.into_bytes()))
+    let clip: Option<(ContentType, Vec<u8>)> = match clipboard::read_for_send() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "clipboard unreadable");
+            notify("Couldn't read the clipboard", &e.to_string());
+            return;
         }
-        _ => match clipboard::get_image() {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(error = %e, "clipboard image unreadable");
-                notify("Couldn't read the clipboard image", &e.to_string());
-                return;
-            }
-        },
     };
     #[cfg(not(windows))]
     let clip: Option<(ContentType, Vec<u8>)> = None;

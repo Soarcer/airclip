@@ -33,7 +33,9 @@ impl OwnWriteGuard {
 
 #[cfg(windows)]
 #[allow(unused_imports)] // get_text is used by the watcher thread and by tests
-pub use win::{get_image, get_text, set_image, set_text, spawn_watcher, ClipboardEvent};
+pub use win::{
+    get_image, get_text, read_for_send, set_image, set_text, spawn_watcher, ClipboardEvent,
+};
 
 #[cfg(windows)]
 mod win {
@@ -280,6 +282,18 @@ mod win {
                 crate::image_clip::dib_to_png(&dib)?,
             ))),
             None => Ok(None),
+        }
+    }
+
+    /// What a send to the phone takes from the clipboard. Text wins when both are
+    /// present: Office and browsers put a bitmap next to copied text, and the text is
+    /// what the user meant.
+    pub fn read_for_send() -> Result<Option<(ContentType, Vec<u8>)>> {
+        match get_text() {
+            Ok(Some(text)) if !text.is_empty() => {
+                Ok(Some((ContentType::classify(&text), text.into_bytes())))
+            }
+            _ => get_image(),
         }
     }
 
